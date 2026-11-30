@@ -45,6 +45,9 @@ pub struct Mesh {
     pub set_names: Vec<String>,
     /// Per texture set: `(first index, index count)` into `indices` (triangles are sorted by set).
     pub set_ranges: Vec<(u32, u32)>,
+    /// Source object (scene mesh name, by index into `part_names`) of every triangle; empty when unknown.
+    pub tri_part: Vec<u32>,
+    pub part_names: Vec<String>,
     nodes: Vec<Node>,
     order: Vec<u32>,
 }
@@ -80,6 +83,8 @@ impl Mesh {
             indices,
             tri_mat: vec![0; n],
             set_names: vec!["Material".to_string()],
+            tri_part: Vec::new(),
+            part_names: Vec::new(),
             nodes: Vec::new(),
             order: Vec::new(),
         };
@@ -148,7 +153,7 @@ impl Mesh {
             for j in 0..slices {
                 let a = i * (slices + 1) + j;
                 let b = a + slices + 1;
-                indices.extend_from_slice(&[a, b, a + 1, a + 1, b, b + 1]);
+                indices.extend_from_slice(&[a, a + 1, b, a + 1, b + 1, b]);
             }
         }
         Mesh::new(vertices, indices)
@@ -204,6 +209,8 @@ impl Mesh {
         let mut bit: Vec<[f32; 3]> = Vec::new();
         let mut indices: Vec<u32> = Vec::new();
         let mut tri_mat: Vec<u32> = Vec::new();
+        let mut tri_part: Vec<u32> = Vec::new();
+        let mut part_names: Vec<String> = Vec::new();
         let all_normals = meshes.iter().all(|m| m.normals.is_some()) && std::env::var_os("SHARD_RECOMPUTE_NORMALS").is_none();
         let all_tangents = all_normals
             && std::env::var_os("SHARD_DERIVATIVE_TANGENTS").is_none()
@@ -223,6 +230,11 @@ impl Mesh {
             }
             indices.extend(m.indices.iter().map(|i| i + base));
             tri_mat.extend(std::iter::repeat(m.material).take(m.indices.len() / 3));
+            let part = part_names.iter().position(|n| *n == m.name).unwrap_or_else(|| {
+                part_names.push(m.name.clone());
+                part_names.len() - 1
+            }) as u32;
+            tri_part.extend(std::iter::repeat(part).take(m.indices.len() / 3));
         }
         let (mut vertices, mut indices) = if all_normals {
             let v: Vec<Vertex> = (0..pos.len())
@@ -257,9 +269,11 @@ impl Mesh {
         order.sort_by_key(|&t| (tri_mat[t] as usize).min(nsets - 1));
         let mut sorted_idx = Vec::with_capacity(indices.len());
         let mut sorted_mat = Vec::with_capacity(ntri);
+        let mut sorted_part = Vec::with_capacity(ntri);
         for &t in &order {
             sorted_idx.extend_from_slice(&indices[3 * t..3 * t + 3]);
             sorted_mat.push((tri_mat[t] as usize).min(nsets - 1) as u32);
+            sorted_part.push(tri_part[t]);
         }
         let mut ranges = vec![(0u32, 0u32); nsets];
         let mut first = 0u32;
@@ -270,6 +284,8 @@ impl Mesh {
         }
         let mut mesh = Mesh::new(vertices, sorted_idx);
         mesh.tri_mat = sorted_mat;
+        mesh.tri_part = sorted_part;
+        mesh.part_names = part_names;
         mesh.set_names = set_names;
         mesh.set_ranges = ranges;
         // The scene of a project is stored in the frame Painter's cameras were recorded in (the strokes' view and

@@ -9,6 +9,7 @@
 
 pub mod edit;
 pub mod import;
+pub mod penumbra;
 
 use std::collections::BTreeMap;
 
@@ -186,6 +187,8 @@ pub enum Tweak {
     Float4([f32; 4]),
     Bool(bool),
     Other,
+    /// Any number of values (a gradient's keys, a curve's points).
+    List(Vec<f32>),
 }
 
 /// `DataResolutionOverride`: the resolution a procedural source is evaluated at.
@@ -311,6 +314,9 @@ pub struct Fill {
     /// 3D placement of the planar / tri-planar / cylindrical projections (`ddd*` of `DataActionFill`).
     #[serde(default)]
     pub projector: Option<Projector>,
+    /// The material graph of a procedural layer (`docs/PENUMBRA.md`): its `penumbra:` sources read its outputs.
+    #[serde(default)]
+    pub graph: Option<penumbra::MaterialGraph>,
 }
 
 /// Placement of a 3D projection: a box of `size` at `position`, rotated by `euler` (radians), in the

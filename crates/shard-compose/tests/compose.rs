@@ -1,4 +1,3 @@
-use std::path::Path;
 
 use shard_compose::{blend, compose};
 use shard_model::import::import_file;
@@ -25,6 +24,7 @@ fn fill_layer(name: &str, color: [f32; 3], bit: u32, blend_mode: BlendMode, opac
                 uv: UvTransform::default(),
                 sources: vec![Source::Uniform { channels: ch, color: Some(color), opacity: 1.0 }],
                 projector: None,
+                graph: None,
             }),
         }],
         mask: None,
@@ -188,6 +188,7 @@ fn masked_fill_layer(name: &str, color: [f32; 3], value: f32) -> Layer {
                 uv: UvTransform::default(),
                 sources: vec![Source::Uniform { channels: ch, color: Some([value, value, value]), opacity: 1.0 }],
                 projector: None,
+                graph: None,
             }),
         }],
     });
@@ -320,6 +321,7 @@ fn masks_with_anchors_are_kept_and_follow_the_anchor() {
             uv: UvTransform::default(),
             sources: vec![Source::Uniform { channels: ChannelSet(u128::MAX), color: Some([v, v, v]), opacity: 1.0 }],
             projector: None,
+            graph: None,
         })
     };
     let reference = |target: u64| {
@@ -329,6 +331,7 @@ fn masks_with_anchors_are_kept_and_follow_the_anchor() {
             uv: UvTransform::default(),
             sources: vec![Source::Reference { channels: ChannelSet(u128::MAX), opacity: 1.0, target, levels: None }],
             projector: None,
+            graph: None,
         })
     };
     let multiply = vec![ChannelBlend { mode: BlendMode(4), channels: ChannelSet(u128::MAX), opacity: 1.0 }];
@@ -478,4 +481,295 @@ fn soft_light_is_photoshops_over_the_whole_range() {
     // below 0.5 the two formulas agree
     let lo = blend(BlendMode(12), 0.3, 0.2);
     assert!((lo - (0.3 - 0.6 * 0.3 * 0.7)).abs() < 1e-6);
+}
+
+#[test]
+fn native_filter_in_layer_content_and_as_filter_layer() {
+    let filter = |id: &str| Effect {
+        uid: next_uid(),
+        visible: true,
+        channels: ChannelSet(u128::MAX),
+        label: None,
+        blend: vec![],
+        kind: EffectKind::Filter { procedural: shard_compose::native::procedural(id) },
+    };
+    let mut own = fill_layer("own", [0.25, 0.5, 1.0], 0, BlendMode::NORMAL, 1.0);
+    own.content.push(filter("invert"));
+    let doc = Document { kind: DocKind::Project, name: "t".into(), root_class: String::new(), layers: vec![own] };
+    let c = compose(&doc, 4, 4, &[0]);
+    let px = c.channels[&0].pixel(2, 2);
+    assert!((px[0] - 0.75).abs() < 1e-5 && (px[1] - 0.5).abs() < 1e-5 && px[2].abs() < 1e-5, "{px:?}");
+    let layer = Layer {
+        uid: next_uid(),
+        kind: LayerKind::Layer,
+        name: "filter".into(),
+        visible: true,
+        blend: vec![],
+        content: vec![filter("invert")],
+        mask: None,
+        children: vec![],
+    };
+    let doc = Document {
+        kind: DocKind::Project,
+        name: "t".into(),
+        root_class: String::new(),
+        layers: vec![layer, fill_layer("base", [0.2, 0.2, 0.2], 0, BlendMode::NORMAL, 1.0)],
+    };
+    let c = compose(&doc, 4, 4, &[0]);
+    let px = c.channels[&0].pixel(1, 1);
+    assert!((px[0] - 0.8).abs() < 1e-5, "a filter layer processes the stack below: {px:?}");
+}
+
+#[test]
+fn native_generator_in_a_mask() {
+    let all = ChannelSet(u128::MAX);
+    let clouds = shard_compose::native::procedural("clouds").unwrap();
+    let mut top = fill_layer("top", [1.0, 1.0, 1.0], 0, BlendMode::NORMAL, 1.0);
+    top.mask = Some(Mask {
+        enabled: true,
+        initial: 0,
+        explicit: true,
+        effects: vec![Effect {
+            uid: next_uid(),
+            visible: true,
+            channels: all,
+            label: None,
+            blend: vec![ChannelBlend { mode: BlendMode::NORMAL, channels: all, opacity: 1.0 }],
+            kind: EffectKind::Fill(Fill {
+                projection: Projection::Uv,
+                filtering: 2,
+                uv: UvTransform::default(),
+                sources: vec![Source::Procedural { channels: all, procedural: clouds.clone(), opacity: 1.0 }],
+                projector: None,
+                graph: None,
+            }),
+        }],
+    });
+    let doc = Document {
+        kind: DocKind::Project,
+        name: "t".into(),
+        root_class: String::new(),
+        layers: vec![top, fill_layer("base", [0.0, 0.0, 0.0], 0, BlendMode::NORMAL, 1.0)],
+    };
+    let c = compose(&doc, 64, 64, &[0]);
+    let expect = shard_compose::native::generate(&clouds, 64, 64).unwrap();
+    for (x, y) in [(3u32, 5u32), (40, 17), (63, 63)] {
+        let px = c.channels[&0].pixel(x, y);
+        assert!((px[0] - expect[(y * 64 + x) as usize]).abs() < 1e-5, "{x},{y}: {px:?}");
+    }
+}
+
+/// Strokes that cover the left half of the texture.
+struct LeftHalf;
+
+impl shard_compose::StrokeRaster for LeftHalf {
+    fn paint(&self, _a: &PaintAction, buf: &mut [f32], w: u32, _h: u32, value: f32, _r: Option<f32>, _s: Option<&shard_compose::Image>, _b: Option<&shard_compose::Image>) {
+        for (i, x) in buf.iter_mut().enumerate() {
+            if (i as u32 % w) < w / 2 {
+                *x = value;
+            }
+        }
+    }
+    fn cache_token(&self) -> Option<u64> {
+        Some(1)
+    }
+}
+
+fn stroke() -> Stroke {
+    Stroke { keys: vec![StrokeKey { pos: [0.5, 0.5], time: 0.0, kind: 0 }], view: [0.0; 16], projection: [0.0; 16], seed: 1, view_type: 1, lazy_distance: 0.0, pressure: vec![], duplicate_count: 0, duplicate_matrix: None }
+}
+
+fn paint_layer(effects: Vec<EffectKind>) -> Layer {
+    Layer {
+        uid: next_uid(),
+        kind: LayerKind::Layer,
+        name: "paint".into(),
+        visible: true,
+        blend: vec![],
+        content: effects
+            .into_iter()
+            .map(|kind| Effect { uid: next_uid(), visible: true, channels: ChannelSet(u128::MAX), label: None, blend: vec![], kind })
+            .collect(),
+        mask: None,
+        children: vec![],
+    }
+}
+
+/// A paint layer writes every channel its brush has a value for, where the strokes went; elsewhere the stack below
+/// shows. An eraser over it brings the stack back.
+#[test]
+fn paint_layer_writes_each_channel_where_painted() {
+    let ch = |b: u32| ChannelSet(1u128 << b);
+    let action = PaintAction {
+        opacity: 1.0,
+        color: vec![
+            Source::Uniform { channels: ch(0), color: Some([1.0, 0.0, 0.0]), opacity: 1.0 },
+            Source::Uniform { channels: ch(7), color: Some([0.2, 0.2, 0.2]), opacity: 1.0 },
+        ],
+        strokes: vec![stroke()].into(),
+        ..Default::default()
+    };
+    let base = |bit| fill_layer("base", [0.5, 0.5, 0.5], bit, BlendMode::NORMAL, 1.0);
+    let doc = |paint: Layer| Document { kind: DocKind::Project, name: "t".into(), root_class: String::new(), layers: vec![paint, base(0), base(7), base(13)] };
+    let raster = LeftHalf;
+    let opts = shard_compose::Options { strokes: Some(&raster), allow_approx: true, ..shard_compose::Options::default() };
+    let c = shard_compose::compose_with(&doc(paint_layer(vec![EffectKind::Paint(action.clone())])), 8, 8, &[0, 7, 13], &opts);
+    let (l, r) = (|b: u32| c.channels[&b].pixel(1, 4), |b: u32| c.channels[&b].pixel(6, 4));
+    assert_eq!(l(0)[..3], [1.0, 0.0, 0.0], "painted colour");
+    assert_eq!(r(0)[..3], [0.5, 0.5, 0.5], "unpainted: the stack below");
+    assert!((l(7)[0] - 0.2).abs() < 1e-6 && (r(7)[0] - 0.5).abs() < 1e-6, "roughness painted too");
+    assert!((l(13)[0] - 0.5).abs() < 1e-6, "metallic has no value in the brush: untouched");
+    let erased = paint_layer(vec![EffectKind::Paint(action.clone()), EffectKind::Eraser(PaintAction { strokes: vec![stroke()].into(), ..Default::default() })]);
+    let c = shard_compose::compose_with(&doc(erased), 8, 8, &[0], &opts);
+    assert_eq!(c.channels[&0].pixel(1, 4)[..3], [0.5, 0.5, 0.5], "erased back to the stack");
+    assert!(c.unsupported.is_empty(), "{:?}", c.unsupported);
+}
+
+#[test]
+fn procedural_layer_reads_its_graph() {
+    use shard_compose::penumbra;
+    use shard_model::penumbra::MaterialGraph;
+    let mut g = MaterialGraph::new(9, "g");
+    g.size_log2 = 6;
+    let (colour, clouds) = (g.add("uniform_color", [0.0, 0.0]), g.add("clouds", [0.0, 0.0]));
+    let (base, rough) = (g.add("out_base_color", [0.0, 0.0]), g.add("out_roughness", [0.0, 0.0]));
+    g.node_mut(colour).unwrap().params.insert("color".into(), Tweak::Float3([0.8, 0.4, 0.2]));
+    g.connect(colour, base, 0);
+    g.connect(clouds, rough, 0);
+    let ch = penumbra::fill_channels();
+    let layer = Layer {
+        uid: next_uid(),
+        kind: LayerKind::Layer,
+        name: "procedural".into(),
+        visible: true,
+        blend: vec![ChannelBlend { mode: BlendMode::NORMAL, channels: ch, opacity: 1.0 }],
+        content: vec![Effect {
+            uid: next_uid(),
+            visible: true,
+            channels: ch,
+            label: None,
+            blend: vec![],
+            kind: EffectKind::Fill(Fill {
+                projection: Projection::Uv,
+                filtering: 2,
+                uv: UvTransform::default(),
+                sources: penumbra::fill_sources(),
+                projector: None,
+                graph: Some(g),
+            }),
+        }],
+        mask: None,
+        children: vec![],
+    };
+    let doc = Document {
+        kind: DocKind::Project,
+        name: "t".into(),
+        root_class: String::new(),
+        layers: vec![layer, fill_layer("base", [0.0, 0.0, 0.0], 13, BlendMode::NORMAL, 1.0)],
+    };
+    let c = compose(&doc, 64, 64, &[0, 7, 13]);
+    let px = c.channels[&0].pixel(10, 20);
+    for (v, s) in px.iter().zip([0.8f32, 0.4, 0.2]) {
+        assert!((v - shard_compose::srgb_to_linear(s)).abs() < 1e-4, "base colour {px:?}");
+    }
+    let clouds_ref = shard_compose::native::generate(&shard_compose::native::procedural("clouds").unwrap(), 64, 64).unwrap();
+    for (x, y) in [(3u32, 5u32), (40, 17), (63, 63)] {
+        let r = c.channels[&7].pixel(x, y)[0];
+        assert!((r - clouds_ref[(y * 64 + x) as usize]).abs() < 1e-4, "roughness at {x},{y}: {r}");
+    }
+    assert!(c.channels[&13].pixel(5, 5)[0].abs() < 1e-6, "metallic has no output in the graph: the layer below stays");
+}
+
+/// `cargo test --release -p shard-compose --test compose procedural_layer_timing -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn procedural_layer_timing() {
+    use shard_compose::penumbra;
+    use shard_model::penumbra::MaterialGraph;
+    let mut g = MaterialGraph::new(11, "g");
+    let (clouds, lv) = (g.add("clouds", [0.0, 0.0]), g.add("levels", [0.0, 0.0]));
+    let (base, rough) = (g.add("out_base_color", [0.0, 0.0]), g.add("out_roughness", [0.0, 0.0]));
+    g.connect(clouds, lv, 0);
+    g.connect(lv, rough, 0);
+    g.connect(clouds, base, 0);
+    let ch = penumbra::fill_channels();
+    let layer = |g: MaterialGraph| Layer {
+        uid: 1,
+        kind: LayerKind::Layer,
+        name: "procedural".into(),
+        visible: true,
+        blend: vec![ChannelBlend { mode: BlendMode::NORMAL, channels: ch, opacity: 1.0 }],
+        content: vec![Effect {
+            uid: 2,
+            visible: true,
+            channels: ch,
+            label: None,
+            blend: vec![],
+            kind: EffectKind::Fill(Fill {
+                projection: Projection::Uv,
+                filtering: 2,
+                uv: UvTransform::default(),
+                sources: penumbra::fill_sources(),
+                projector: None,
+                graph: Some(g),
+            }),
+        }],
+        mask: None,
+        children: vec![],
+    };
+    let doc = |g: MaterialGraph| Document { kind: DocKind::Project, name: "t".into(), root_class: String::new(), layers: vec![layer(g)] };
+    for side in [1024u32, 2048] {
+        g.size_log2 = if side == 1024 { 10 } else { 11 };
+        let t = std::time::Instant::now();
+        compose(&doc(g.clone()), side, side, &[0, 7]);
+        let cold = t.elapsed();
+        g.node_mut(lv).unwrap().params.insert("gamma".into(), Tweak::Float(1.3 + side as f32 * 1e-4));
+        let t = std::time::Instant::now();
+        compose(&doc(g.clone()), side, side, &[0, 7]);
+        eprintln!("procedural layer, base colour + roughness {side}²: cold {cold:?}, levels edit {:?}", t.elapsed());
+    }
+}
+
+/// A shelf material as a layer, at a texture set's size: every channel it writes, and how long it takes.
+/// `SHARD_TEST_SHARDMAT=path.shardmat cargo test --release -p shard-compose --test compose shelf_material_layer -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn shelf_material_layer() {
+    use shard_compose::penumbra;
+    let Some(path) = std::env::var_os("SHARD_TEST_SHARDMAT") else { return };
+    let g: shard_model::penumbra::MaterialGraph = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let side = std::env::var("SHARD_TEST_SIDE").ok().and_then(|s| s.parse().ok()).unwrap_or(2048u32);
+    let ch = penumbra::fill_channels();
+    let layer = Layer {
+        uid: next_uid(),
+        kind: LayerKind::Layer,
+        name: "shelf".into(),
+        visible: true,
+        blend: vec![ChannelBlend { mode: BlendMode::NORMAL, channels: ch, opacity: 1.0 }],
+        content: vec![Effect {
+            uid: next_uid(),
+            visible: true,
+            channels: ch,
+            label: None,
+            blend: vec![],
+            kind: EffectKind::Fill(Fill { projection: Projection::Uv, filtering: 2, uv: UvTransform::default(), sources: penumbra::fill_sources(), projector: None, graph: Some(g.clone()) }),
+        }],
+        mask: None,
+        children: vec![],
+    };
+    let doc = Document { kind: DocKind::Project, name: "t".into(), root_class: String::new(), layers: vec![layer] };
+    for bit in [0u32, 7, 13, 22, 1] {
+        let t = std::time::Instant::now();
+        let img = penumbra::channel_image(&g, bit);
+        eprintln!("channel {bit}: graph {:?} in {:.0} ms", img.as_ref().map(|r| r.as_ref().map(|i| (i.w, i.n)).map_err(|e| e.clone())), t.elapsed().as_secs_f64() * 1000.0);
+    }
+    let t = std::time::Instant::now();
+    let c = compose(&doc, side, side, &[0, 7, 13, 22, 1]);
+    eprintln!("compose {side}²: {:.0} ms", t.elapsed().as_secs_f64() * 1000.0);
+    for bit in [0u32, 7, 13, 22, 1] {
+        match c.channels.get(&bit) {
+            Some(img) => eprintln!("channel {bit}: {:?} at the middle", img.pixel(side / 2, side / 2)),
+            None => eprintln!("channel {bit}: MISSING"),
+        }
+    }
 }

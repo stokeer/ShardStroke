@@ -23,6 +23,12 @@ pub struct Config {
     pub highlight: Option<[u8; 3]>,
     /// Animation level: 0 off, 1 basic, 2 advanced.
     pub animation: u8,
+    /// Interface style: 0 Pixel, 1 Standard (`theme::Style`).
+    pub ui_style: u8,
+    /// Interface font: 0 Pixel, 1 Mono, 2 Sans (`theme::Font`).
+    pub ui_font: u8,
+    /// The first-launch setup was finished (or skipped); it is not offered again.
+    pub setup_done: bool,
     /// Windows stay where they are: no X, no moving, tabbing, splitting or resizing.
     pub lock_layout: bool,
     /// Stripes over a texture set still loading, and its outline (sRGB).
@@ -34,6 +40,13 @@ pub struct Config {
     pub viewport_msaa: u32,
     /// Show frame time, FPS and CPU / GPU usage in the viewport.
     pub show_stats: bool,
+    /// Background of the material graph: 0 dots, 1 lines.
+    pub graph_grid: u8,
+    /// Material graph: nodes without thumbnails; links curved (0), straight (1) or angled (2).
+    pub graph_compact: bool,
+    /// The automation connection (`control`) starts with the app.
+    pub automation: bool,
+    pub graph_links: u8,
     /// Last Export Textures settings: folder, and `template,png,size,padding,normal` (size 0 = each set's own,
     /// padding -1 = infinite, normal 0 = the template's / 1 OpenGL / 2 DirectX).
     pub export_dir: Option<PathBuf>,
@@ -74,12 +87,19 @@ impl Default for Config {
             autosave_secs: 0,
             highlight: None,
             animation: 2,
+            ui_style: 0,
+            ui_font: 0,
+            setup_done: false,
             lock_layout: false,
             loading_fill: LOADING_FILL,
             loading_outline: LOADING_OUTLINE,
             selection_outline: SELECTION_OUTLINE,
             viewport_msaa: 4,
             show_stats: false,
+            graph_grid: 0,
+            graph_compact: false,
+            automation: false,
+            graph_links: 0,
             export_dir: None,
             export: [0, 1, 0, -1, 0, 0],
             ai_denoise: true,
@@ -133,6 +153,18 @@ impl Config {
                 cfg.lock_layout = f[2] == "1";
                 continue;
             }
+            if f.len() == 3 && f[0] == "option" && f[1] == "ui_style" {
+                cfg.ui_style = f[2].parse::<u8>().unwrap_or(0).min(1);
+                continue;
+            }
+            if f.len() == 3 && f[0] == "option" && f[1] == "ui_font" {
+                cfg.ui_font = f[2].parse::<u8>().unwrap_or(0).min(2);
+                continue;
+            }
+            if f.len() == 3 && f[0] == "option" && f[1] == "setup_done" {
+                cfg.setup_done = f[2] == "1";
+                continue;
+            }
             if f.len() == 3 && f[0] == "option" && f[1] == "animation" {
                 cfg.animation = f[2].parse::<u8>().unwrap_or(2).min(2);
                 continue;
@@ -159,6 +191,18 @@ impl Config {
                     cfg.export = [v[0], v[1], v[2], v[3], v[4], v.get(5).copied().unwrap_or(0)];
                 }
                 continue;
+            }
+            if f.len() == 3 && f[0] == "option" && f[1] == "automation" {
+                cfg.automation = f[2] == "1";
+            }
+            if f.len() == 3 && f[0] == "option" && f[1] == "graph_compact" {
+                cfg.graph_compact = f[2] == "1";
+            }
+            if f.len() == 3 && f[0] == "option" && f[1] == "graph_links" {
+                cfg.graph_links = f[2].parse::<u8>().unwrap_or(0).min(2);
+            }
+            if f.len() == 3 && f[0] == "option" && f[1] == "graph_grid" {
+                cfg.graph_grid = f[2].parse::<u8>().unwrap_or(0).min(1);
             }
             if f.len() == 3 && f[0] == "option" && f[1] == "show_stats" {
                 cfg.show_stats = f[2] == "1";
@@ -228,6 +272,10 @@ impl Config {
         out.push_str(&format!("option\tautosave_every\t{}\n", self.autosave_secs));
         out.push_str(&format!("option\tviewport_msaa\t{}\n", self.viewport_msaa));
         out.push_str(&format!("option\tshow_stats\t{}\n", self.show_stats as u8));
+        out.push_str(&format!("option\tgraph_grid\t{}\n", self.graph_grid));
+        out.push_str(&format!("option\tgraph_compact\t{}\n", self.graph_compact as u8));
+        out.push_str(&format!("option\tautomation\t{}\n", self.automation as u8));
+        out.push_str(&format!("option\tgraph_links\t{}\n", self.graph_links));
         if let Some(d) = &self.export_dir {
             out.push_str(&format!("option\texport_dir\t{}\n", d.display()));
         }
@@ -235,6 +283,9 @@ impl Config {
         out.push_str(&format!("option\texport\t{},{},{},{},{},{}\n", e[0], e[1], e[2], e[3], e[4], e[5]));
         out.push_str(&format!("option\tai_denoise\t{}\n", self.ai_denoise as u8));
         out.push_str(&format!("option\tanimation\t{}\n", self.animation));
+        out.push_str(&format!("option\tui_style\t{}\n", self.ui_style));
+        out.push_str(&format!("option\tui_font\t{}\n", self.ui_font));
+        out.push_str(&format!("option\tsetup_done\t{}\n", self.setup_done as u8));
         out.push_str(&format!("option\tlock_layout\t{}\n", self.lock_layout as u8));
         if let Some([r, g, b]) = self.highlight {
             out.push_str(&format!("option\thighlight\t{r:02X}{g:02X}{b:02X}\n"));

@@ -15,6 +15,8 @@ use std::sync::Arc;
 
 mod procedural;
 pub mod graph;
+pub mod native;
+pub mod penumbra;
 pub use procedural::{MeshMap, MeshMaps, NoMaps, render_size, Surface, ProjSpec, UvXform, project_sample};
 
 use shard_model::*;
@@ -61,7 +63,8 @@ fn components(bit: u32) -> usize {
     }
 }
 
-fn default_value(bit: u32) -> Vec<f32> {
+/// What a texel no layer writes shows on channel `bit` (linear).
+pub fn default_value(bit: u32) -> Vec<f32> {
     match bit {
         22 => vec![0.5, 0.5, 1.0],
         7 => vec![0.3], // Painter's default roughness when no layer writes the channel
@@ -231,8 +234,31 @@ pub fn brush_shape_is_textured(p: &Procedural) -> bool {
     p.resource.is_some() && p.graph_name() != Some("shape_v2")
 }
 
+/// A brush alpha that is a picture file (`file:<path>.png`...): its luminance times its alpha, made square.
+pub fn is_image_alpha(resource: &str) -> bool {
+    resource.strip_prefix("file:").is_some_and(|p| {
+        let e = p.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+        matches!(e.as_str(), "png" | "jpg" | "jpeg" | "tga" | "bmp" | "tif" | "tiff" | "exr")
+    })
+}
+
+/// The alpha of a textured brush, rendered once per action (the plain round brush is analytic).
+fn brush_shape(b: &shard_model::Brush, ctx: &Ctx) -> Option<Arc<Image>> {
+    let p = b.shape.as_ref().filter(|p| brush_shape_is_textured(p))?;
+    if std::env::var_os("SHARD_BRUSH_ANALYTIC").is_some() {
+        return None;
+    }
+    if let Some(data) = native::alpha(p, BRUSH_SHAPE_SIDE) {
+        return Some(Arc::new(Image { w: BRUSH_SHAPE_SIDE, h: BRUSH_SHAPE_SIDE, n: 1, data }));
+    }
+    if let Some(r) = p.resource.as_deref().filter(|r| is_image_alpha(r)) {
+        return ctx.opts.bitmaps.bitmap(r).map(|b| Arc::new(stencil_square(&b)));
+    }
+    ctx.opts.maps.render_graph(p, None, BRUSH_SHAPE_SIDE, BRUSH_SHAPE_SIDE, None)
+}
+
 /// Replays recorded paint strokes of a texture set into a single-channel texture-space buffer.
-pub trait StrokeRaster {
+pub trait StrokeRaster: Sync {
     /// Blend every stroke of `action` into `buf` (`w * h`): towards `value` for painting, or towards
     /// `revert` when erasing. `stencil` is the rendered image of a procedural stencil (a symbol, a noise):
     /// its first channel limits where the strokes show. `shape` is the rendered alpha of the brush when it is not
@@ -262,7 +288,7 @@ pub trait StrokeRaster {
 }
 
 /// Supplies decoded bitmap resources by the URL stored in the document.
-pub trait BitmapProvider {
+pub trait BitmapProvider: Sync {
     fn bitmap(&self, resource: &str) -> Option<Arc<Image>>;
 
     /// Are the values of this bitmap sRGB-encoded when it fills a colour channel? (Known after `bitmap`.)
@@ -475,9 +501,9 @@ struct Ctx<'a> {
     opts: &'a Options<'a>,
     /// Evaluated masks by layer address, with the notes/approximations they produced (masks do not
     /// depend on the channel, so several channels of one document share them).
-    masks: &'a mut std::collections::HashMap<usize, (Scalar, Vec<String>, Vec<String>, bool)>,
+    masks: &'a std::sync::Mutex<std::collections::HashMap<usize, (Scalar, Vec<String>, Vec<String>, bool)>>,
     /// Anchor point snapshots by `(anchor uid, channel bit)`; mask values use [`MASK_ANCHOR`].
-    anchors: &'a mut std::collections::HashMap<(u64, u32), Arc<Image>>,
+    anchors: &'a std::sync::Mutex<std::collections::HashMap<(u64, u32), Arc<Image>>>,
     /// Keys of the anchor points written by this pass, in order (a checkpoint carries those of its layers).
     anchor_log: Vec<(u64, u32)>,
     /// Coverage (0..1 per texel) of the isolated group whose children are being composed: what its layers
@@ -521,7 +547,7 @@ mod prof {
 
 /// Publish an anchor point (and remember that this pass wrote it).
 fn set_anchor(ctx: &mut Ctx, key: (u64, u32), img: Arc<Image>) {
-    ctx.anchors.insert(key, img);
+    ctx.anchors.lock().unwrap().insert(key, img);
     ctx.anchor_log.push(key);
 }
 
@@ -532,24 +558,56 @@ pub fn compose(doc: &Document, w: u32, h: u32, channel_bits: &[u32]) -> Composit
 pub fn compose_with(doc: &Document, w: u32, h: u32, channel_bits: &[u32], opts: &Options) -> Composite {
     let mut notes = Vec::new();
     let mut approx = Vec::new();
-    let mut masks = std::collections::HashMap::new();
-    let mut anchors = std::collections::HashMap::new();
+    let masks = std::sync::Mutex::new(std::collections::HashMap::new());
+    let anchors = std::sync::Mutex::new(std::collections::HashMap::new());
     let mut out = Composite::default();
     let layer_hashes = layer_hash_map(&doc.layers, opts);
-    for &bit in channel_bits {
+    // the diagnostics that read the accumulator after every layer keep the CPU path and one channel at a time
+    let diag = ["SHARD_PROBE_LAYERS", "SHARD_PROBE_PIXEL", "SHARD_TRACE_LAYERS"].iter().any(|v| std::env::var_os(v).is_some());
+    let channel = |bit: u32| -> (u32, Image, Vec<String>, Vec<String>) {
+        let (mut notes, mut approx) = (Vec::new(), Vec::new());
         let mut acc = Image::filled(w, h, &default_value(bit));
-        let mut ctx = Ctx { w, h, notes: &mut notes, approx: &mut approx, opts, masks: &mut masks, anchors: &mut anchors, unreliable: false, replay_group_decals: false, name: &doc.name, ck: layer_hashes.as_ref(), ck_cur: 0, ck_next: None, anchor_log: Vec::new(), alpha: None, gpu: None, gpu_dirty: false };
-        // the diagnostics that read the accumulator after every layer keep the CPU path
-        let diag = ["SHARD_PROBE_LAYERS", "SHARD_PROBE_PIXEL", "SHARD_TRACE_LAYERS"].iter().any(|v| std::env::var_os(v).is_some());
+        let mut ctx = Ctx { w, h, notes: &mut notes, approx: &mut approx, opts, masks: &masks, anchors: &anchors, unreliable: false, replay_group_decals: false, name: &doc.name, ck: layer_hashes.as_ref(), ck_cur: 0, ck_next: None, anchor_log: Vec::new(), alpha: None, gpu: None, gpu_dirty: false };
         ctx.gpu = if diag { None } else { opts.gpu.and_then(|g| g.session()) };
         let t_bit = std::time::Instant::now();
         ctx.ck_next = top_level_base(&ctx, bit, &acc);
         apply_layers(&doc.layers, bit, &mut acc, &mut ctx);
+        drop(ctx);
         if std::env::var_os("SHARD_TRACE_TIMING").is_some() {
             let [m, c, b, g, k, r, hh, hid, gs] = prof::take();
-            eprintln!("[time] channel {bit}: {:?}  (mask {m} ms, content {c} ms [hits {hh}], blend {b} ms, group copy+merge {g} ms, ckpt put {k} ms, ckpt restore {r} ms, hidden anchor layers {hid} ms, gpu up/down {gs} ms)", t_bit.elapsed());
+            eprintln!("[time] channel {bit}: {:?}  (mask {m} ms, content {c} ms [hits {hh}], blend {b} ms, group copy+merge {g} ms, ckpt put {k} ms, ckpt restore {r} ms, hidden anchor layers {hid} ms, gpu up/down {gs} ms; summed over the channels running at the same time)", t_bit.elapsed());
         }
         leave_working_space(&mut acc, bit, opts);
+        (bit, acc, notes, approx)
+    };
+    // Channels run side by side unless a mask reads an anchor point: the anchors masks read (their own, or the base
+    // colour's) are written while another channel's pass evaluates them, so those stacks keep the order (base colour
+    // first). SHARD_SERIAL_CHANNELS=1: always one after the other.
+    use rayon::prelude::*;
+    let done: Vec<(u32, Image, Vec<String>, Vec<String>)> = if diag || std::env::var_os("SHARD_SERIAL_CHANNELS").is_some() {
+        let (first, rest): (Vec<u32>, Vec<u32>) = channel_bits.iter().partition(|b| **b == 0);
+        first.into_iter().chain(rest).map(&channel).collect()
+    } else if masks_read_anchors(&doc.layers) {
+        // the base colour first (masks read its anchors), then every mask the other channels can ask for, in the
+        // order of the stack, so that their passes only read finished masks and anchors
+        let (first, rest): (Vec<u32>, Vec<u32>) = channel_bits.iter().partition(|b| **b == 0);
+        let mut done: Vec<_> = first.into_iter().map(&channel).collect();
+        let (mut notes, mut approx) = (Vec::new(), Vec::new());
+        let mut ctx = Ctx { w, h, notes: &mut notes, approx: &mut approx, opts, masks: &masks, anchors: &anchors, unreliable: false, replay_group_decals: false, name: &doc.name, ck: layer_hashes.as_ref(), ck_cur: 0, ck_next: None, anchor_log: Vec::new(), alpha: None, gpu: None, gpu_dirty: false };
+        let t = std::time::Instant::now();
+        prefetch_masks(&doc.layers, &mut ctx);
+        drop(ctx);
+        if std::env::var_os("SHARD_TRACE_TIMING").is_some() {
+            eprintln!("[time] masks for the other channels: {:?}", t.elapsed());
+        }
+        done.extend(rest.into_par_iter().map(&channel).collect::<Vec<_>>());
+        done
+    } else {
+        channel_bits.par_iter().map(|b| channel(*b)).collect()
+    };
+    for (bit, acc, n, a) in done {
+        notes.extend(n);
+        approx.extend(a);
         out.channels.insert(bit, acc);
     }
     notes.sort();
@@ -751,6 +809,44 @@ fn effect_refs(effects: &[Effect], out: &mut Vec<u64>) {
     }
 }
 
+/// Evaluate the masks that write anchor points (what other masks read), in the order the channel passes reach them
+/// (a layer's mask, then its children, from the bottom of the stack up); click-mask groups in both variants. Masks
+/// that only read are then safe to evaluate from any channel.
+fn prefetch_masks(layers: &[Layer], ctx: &mut Ctx) {
+    fn writes(es: &[Effect]) -> bool {
+        es.iter().any(|e| match &e.kind {
+            EffectKind::Anchor { .. } => e.uid != 0,
+            EffectKind::Group { children } => writes(children),
+            _ => false,
+        })
+    }
+    for l in layers.iter().rev().filter(|l| l.visible) {
+        if l.mask.as_ref().is_some_and(|m| writes(&m.effects)) {
+            let click = l.kind == LayerKind::Group && l.mask.as_ref().is_some_and(|k| !has_generators(&k.effects) && k.enabled);
+            for replay in [false, true].into_iter().take(1 + click as usize) {
+                let key = l as *const Layer as usize + replay as usize;
+                if !ctx.masks.lock().unwrap().contains_key(&key) {
+                    ctx.replay_group_decals = replay;
+                    let _ = mask_value(l, ctx);
+                    ctx.replay_group_decals = false;
+                }
+            }
+        }
+        prefetch_masks(&l.children, ctx);
+    }
+}
+
+/// Does any mask of the stack read an anchor point?
+fn masks_read_anchors(layers: &[Layer]) -> bool {
+    layers.iter().any(|l| {
+        let mut refs = Vec::new();
+        if let Some(m) = &l.mask {
+            effect_refs(&m.effects, &mut refs);
+        }
+        !refs.is_empty() || masks_read_anchors(&l.children)
+    })
+}
+
 /// Does the effect list define anchor `uid` (also inside groups)?
 fn defines_anchor(effects: &[Effect], uid: u64) -> bool {
     effects.iter().any(|e| match &e.kind {
@@ -844,9 +940,9 @@ pub fn layer_mask(doc: &Document, path: &[usize], w: u32, h: u32, opts: &Options
     }
     let target = target?;
     let (mut notes, mut approx) = (Vec::new(), Vec::new());
-    let mut masks = std::collections::HashMap::new();
-    let mut anchors = std::collections::HashMap::new();
-    let mut ctx = Ctx { w, h, notes: &mut notes, approx: &mut approx, opts, masks: &mut masks, anchors: &mut anchors, unreliable: false, replay_group_decals: false, name: &doc.name, ck: None, ck_cur: 0, ck_next: None, anchor_log: Vec::new(), alpha: None, gpu: None, gpu_dirty: false };
+    let masks = std::sync::Mutex::new(std::collections::HashMap::new());
+    let anchors = std::sync::Mutex::new(std::collections::HashMap::new());
+    let mut ctx = Ctx { w, h, notes: &mut notes, approx: &mut approx, opts, masks: &masks, anchors: &anchors, unreliable: false, replay_group_decals: false, name: &doc.name, ck: None, ck_cur: 0, ck_next: None, anchor_log: Vec::new(), alpha: None, gpu: None, gpu_dirty: false };
     // Anchors only exist once the layers that define them were evaluated. Evaluate just those
     // (transitively), not the whole stack; fall back to the full walk when an anchor lives in layer
     // content. This keeps interactive previews fast.
@@ -888,14 +984,14 @@ pub fn compose_with_masks(
 ) -> (Composite, Vec<(Vec<usize>, Vec<f32>)>) {
     let mut notes = Vec::new();
     let mut approx = Vec::new();
-    let mut masks = std::collections::HashMap::new();
-    let mut anchors = std::collections::HashMap::new();
+    let masks = std::sync::Mutex::new(std::collections::HashMap::new());
+    let anchors = std::sync::Mutex::new(std::collections::HashMap::new());
     let mut out = Composite::default();
     let mut harvested = Vec::new();
     let layer_hashes = layer_hash_map(&doc.layers, opts);
     for (k, &bit) in channel_bits.iter().enumerate() {
         let mut acc = Image::filled(w, h, &default_value(bit));
-        let mut ctx = Ctx { w, h, notes: &mut notes, approx: &mut approx, opts, masks: &mut masks, anchors: &mut anchors, unreliable: false, replay_group_decals: false, name: &doc.name, ck: layer_hashes.as_ref(), ck_cur: 0, ck_next: None, anchor_log: Vec::new(), alpha: None, gpu: None, gpu_dirty: false };
+        let mut ctx = Ctx { w, h, notes: &mut notes, approx: &mut approx, opts, masks: &masks, anchors: &anchors, unreliable: false, replay_group_decals: false, name: &doc.name, ck: layer_hashes.as_ref(), ck_cur: 0, ck_next: None, anchor_log: Vec::new(), alpha: None, gpu: None, gpu_dirty: false };
         ctx.ck_next = top_level_base(&ctx, bit, &acc);
         apply_layers(&doc.layers, bit, &mut acc, &mut ctx);
         if k == 0 {
@@ -936,9 +1032,9 @@ pub fn compose_with_masks(
 /// Every mask of the stack (one pass): `(path, layer name, preview)` in top-first tree order.
 pub fn all_masks(doc: &Document, w: u32, h: u32, opts: &Options) -> Vec<(Vec<usize>, String, MaskPreview)> {
     let (mut notes, mut approx) = (Vec::new(), Vec::new());
-    let mut masks = std::collections::HashMap::new();
-    let mut anchors = std::collections::HashMap::new();
-    let mut ctx = Ctx { w, h, notes: &mut notes, approx: &mut approx, opts, masks: &mut masks, anchors: &mut anchors, unreliable: false, replay_group_decals: false, name: &doc.name, ck: None, ck_cur: 0, ck_next: None, anchor_log: Vec::new(), alpha: None, gpu: None, gpu_dirty: false };
+    let masks = std::sync::Mutex::new(std::collections::HashMap::new());
+    let anchors = std::sync::Mutex::new(std::collections::HashMap::new());
+    let mut ctx = Ctx { w, h, notes: &mut notes, approx: &mut approx, opts, masks: &masks, anchors: &anchors, unreliable: false, replay_group_decals: false, name: &doc.name, ck: None, ck_cur: 0, ck_next: None, anchor_log: Vec::new(), alpha: None, gpu: None, gpu_dirty: false };
     let mut acc = Image::filled(w, h, &default_value(0));
     apply_layers(&doc.layers, 0, &mut acc, &mut ctx);
     let mut out = Vec::new();
@@ -998,9 +1094,9 @@ fn effects_have_fill(es: &[Effect]) -> bool {
 /// stack (so anchor points and masks exist) and then asks each layer for what it writes on `bit`, alone.
 pub fn thumbnails(doc: &Document, w: u32, h: u32, bit: u32, opts: &Options) -> Thumbnails {
     let (mut notes, mut approx) = (Vec::new(), Vec::new());
-    let mut masks = std::collections::HashMap::new();
-    let mut anchors = std::collections::HashMap::new();
-    let mut ctx = Ctx { w, h, notes: &mut notes, approx: &mut approx, opts, masks: &mut masks, anchors: &mut anchors, unreliable: false, replay_group_decals: false, name: &doc.name, ck: None, ck_cur: 0, ck_next: None, anchor_log: Vec::new(), alpha: None, gpu: None, gpu_dirty: false };
+    let masks = std::sync::Mutex::new(std::collections::HashMap::new());
+    let anchors = std::sync::Mutex::new(std::collections::HashMap::new());
+    let mut ctx = Ctx { w, h, notes: &mut notes, approx: &mut approx, opts, masks: &masks, anchors: &anchors, unreliable: false, replay_group_decals: false, name: &doc.name, ck: None, ck_cur: 0, ck_next: None, anchor_log: Vec::new(), alpha: None, gpu: None, gpu_dirty: false };
     let mut acc = Image::filled(w, h, &default_value(bit));
     apply_layers(&doc.layers, bit, &mut acc, &mut ctx);
     let base = Image::filled(w, h, &default_value(bit));
@@ -1012,7 +1108,7 @@ pub fn thumbnails(doc: &Document, w: u32, h: u32, bit: u32, opts: &Options) -> T
             if l.kind != LayerKind::Group && effects_have_fill(&l.content) {
                 if let Some((content, _)) = content_value(l, bit, n, base, ctx) {
                     let img = match content {
-                        Content::Map(img) => img,
+                        Content::Map(img) | Content::Covered(img, _) => img,
                         Content::Const(v) => {
                             let mut data = Vec::with_capacity(npx * v.len());
                             for _ in 0..npx {
@@ -1358,7 +1454,7 @@ fn apply_layers_chained(layers: &[Layer], bit: u32, acc: &mut Image, ctx: &mut C
                 .iter()
                 .rev()
                 .filter(|k| seen.insert(**k))
-                .filter_map(|k| ctx.anchors.get(k).map(|a| (*k, a.clone())))
+                .filter_map(|k| ctx.anchors.lock().unwrap().get(k).map(|a| (*k, a.clone())))
                 .collect();
             let t_ck = std::time::Instant::now();
             checkpoints::put(
@@ -1381,7 +1477,7 @@ fn apply_layers_chained(layers: &[Layer], bit: u32, acc: &mut Image, ctx: &mut C
 /// every layer, base colour only -- which layer puts a mark somewhere. (A group prints its own children first, on the
 /// picture of the group.)
 /// A bitmap as a square grey stencil (alpha times luminance), stretched over the stencil's unit square.
-fn stencil_square(b: &Image) -> Image {
+pub fn stencil_square(b: &Image) -> Image {
     let side = b.w.max(b.h).clamp(16, 1024);
     let mut data = Vec::with_capacity((side * side) as usize);
     for y in 0..side {
@@ -1495,7 +1591,7 @@ fn stack_effects(prev: (Content, f32), new: (Content, f32), e: &Effect, bit: u32
         (b, s) => {
             let get = |c: &Content, w: usize, h: usize| -> Image {
                 match c {
-                    Content::Map(i) => i.clone(),
+                    Content::Map(i) | Content::Covered(i, _) => i.clone(),
                     Content::Const(v) => {
                         let mut d = Vec::with_capacity(w * h * v.len());
                         for _ in 0..w * h {
@@ -1530,6 +1626,9 @@ fn stack_effects(prev: (Content, f32), new: (Content, f32), e: &Effect, bit: u32
 enum Content {
     Const(Vec<f32>),
     Map(Image),
+    /// Painted content: values where strokes went and their coverage (0..1 per texel); elsewhere the layer is
+    /// transparent.
+    Covered(Image, Arc<Vec<f32>>),
 }
 
 /// Bilinear sample of `img` at normalised `(u, v)` (v = 0 at the top row), wrapping, component `c`
@@ -1599,6 +1698,55 @@ fn bitmap_map(f: &Fill, resource: &str, n: usize, name: &str, ctx: &mut Ctx) -> 
     }
     if ctx.opts.aces_working {
         convert_colour(&mut out, &SRGB_TO_ACESCG);
+    }
+    Some(out)
+}
+
+/// Channel `bit` of a procedural layer: its graph's output, laid on the texture through the fill's UV transform
+/// like a bitmap (the base colour is sRGB-encoded, as a graph holds colours).
+fn penumbra_map(f: &Fill, bit: u32, n: usize, name: &str, ctx: &mut Ctx) -> Option<Image> {
+    if f.projection != Projection::Uv {
+        ctx.notes.push(format!("procedural layer with {:?} projection on '{name}'", f.projection));
+        return None;
+    }
+    let g = f.graph.as_ref()?;
+    let img = match penumbra::channel_image(g, bit)? {
+        Ok(img) => img,
+        Err(e) => {
+            ctx.notes.push(format!("graph of '{name}': {e}"));
+            return None;
+        }
+    };
+    let (w, h) = (ctx.w, ctx.h);
+    let mut data = vec![0.0f32; (w * h) as usize * n];
+    if (img.w, img.h) == (w, h) && f.uv == UvTransform::default() {
+        // the graph's size and no transform: texel for texel
+        procedural::par_rows(&mut data, w as usize * n, |y, row| {
+            for x in 0..w as usize {
+                let px = img.pixel(x as u32, y as u32);
+                for c in 0..n {
+                    row[x * n + c] = if n == 1 && img.n >= 3 { (px[0] + px[1] + px[2]) / 3.0 } else { px[c.min(img.n - 1)] };
+                }
+            }
+        });
+    } else {
+        let xf = procedural::UvXform::new(&f.uv);
+        procedural::par_rows(&mut data, w as usize * n, |y, row| {
+            let v = (y as f32 + 0.5) / h as f32;
+            for x in 0..w as usize {
+                let (su, sv) = xf.map((x as f32 + 0.5) / w as f32, v);
+                for c in 0..n {
+                    row[x * n + c] = sample(&img, su, sv, c, n);
+                }
+            }
+        });
+    }
+    let mut out = Image { w, h, n, data };
+    if bit == 0 && n >= 3 {
+        procedural::par_rows(&mut out.data, w as usize * n, |_, row| row.iter_mut().for_each(|v| *v = srgb_to_linear(v.clamp(0.0, 1.0))));
+        if ctx.opts.aces_working {
+            convert_colour(&mut out, &SRGB_TO_ACESCG);
+        }
     }
     Some(out)
 }
@@ -1787,8 +1935,11 @@ fn persist_key(l: &Layer, ctx: &Ctx) -> Option<(u64, Vec<u64>)> {
     debug_hash(m).hash(&mut h);
     for t in &reads {
         // the lookup the evaluation itself does: the mask-stack anchor, else the content anchor of colour
-        let found = ctx.anchors.get(&(*t, MASK_ANCHOR)).or_else(|| ctx.anchors.get(&(*t, 0)));
-        (*t, found.map(|a| image_fingerprint(a))).hash(&mut h);
+        let found = {
+            let a = ctx.anchors.lock().unwrap();
+            a.get(&(*t, MASK_ANCHOR)).or_else(|| a.get(&(*t, 0))).cloned()
+        };
+        (*t, found.map(|a| image_fingerprint(&a))).hash(&mut h);
     }
     Some((h.finish(), writes))
 }
@@ -1813,8 +1964,8 @@ fn scalar_to_store(s: &Scalar) -> mask_store::Value {
 fn mask_value(l: &Layer, ctx: &mut Ctx) -> (Scalar, bool) {
     // the replayed variant of a group mask is cached apart from the plain one (addresses are even)
     let key = l as *const Layer as usize + ctx.replay_group_decals as usize;
-    if let Some((s, n, a, u)) = ctx.masks.get(&key) {
-        let (s, n, a, u) = (s.clone(), n.clone(), a.clone(), *u);
+    let hit = ctx.masks.lock().unwrap().get(&key).cloned();
+    if let Some((s, n, a, u)) = hit {
         ctx.notes.extend(n);
         ctx.approx.extend(a);
         return (s, u);
@@ -1831,7 +1982,7 @@ fn mask_value(l: &Layer, ctx: &mut Ctx) -> (Scalar, bool) {
             }
             ctx.notes.extend(n.iter().cloned());
             ctx.approx.extend(a.iter().cloned());
-            ctx.masks.insert(key, (s.clone(), n, a, u));
+            ctx.masks.lock().unwrap().insert(key, (s.clone(), n, a, u));
             return (s, u);
         }
     }
@@ -1844,14 +1995,14 @@ fn mask_value(l: &Layer, ctx: &mut Ctx) -> (Scalar, bool) {
         let anchors: Vec<(u64, std::sync::Arc<Vec<u16>>)> = writes
             .iter()
             .filter_map(|uid| {
-                let img = ctx.anchors.get(&(*uid, MASK_ANCHOR))?;
+                let img = ctx.anchors.lock().unwrap().get(&(*uid, MASK_ANCHOR)).cloned()?;
                 let q = img.data.iter().map(|x| (x.clamp(0.0, 1.0) * 65535.0 + 0.5) as u16).collect();
                 Some((*uid, std::sync::Arc::new(q)))
             })
             .collect();
         mask_store::put(pk, scalar_to_store(&v), n.clone(), a.clone(), unreliable, anchors);
     }
-    ctx.masks.insert(key, (v.clone(), n, a, unreliable));
+    ctx.masks.lock().unwrap().insert(key, (v.clone(), n, a, unreliable));
     (v, unreliable)
 }
 
@@ -1907,11 +2058,10 @@ fn mask_effects(effects: &[Effect], mut v: Scalar, l: &Layer, ctx: &mut Ctx, npx
                             }
                         }
                         Source::Reference { target, opacity, levels: ref_levels, .. } => {
-                            let found = ctx
-                                .anchors
-                                .get(&(*target, MASK_ANCHOR))
-                                .or_else(|| ctx.anchors.get(&(*target, 0)))
-                                .cloned();
+                            let found = {
+                                let a = ctx.anchors.lock().unwrap();
+                                a.get(&(*target, MASK_ANCHOR)).or_else(|| a.get(&(*target, 0))).cloned()
+                            };
                             if std::env::var_os("SHARD_TRACE_ANCHOR").is_some() {
                                 eprintln!(
                                     "[anchor] '{}' reads {target}: {}",
@@ -1946,7 +2096,9 @@ fn mask_effects(effects: &[Effect], mut v: Scalar, l: &Layer, ctx: &mut Ctx, npx
                         }
                         Source::Procedural { procedural, opacity, .. } => {
                             let t0 = std::time::Instant::now();
-                            let gen = if ctx.opts.allow_approx {
+                            let gen = if let Some(values) = native::generate(procedural, ctx.w, ctx.h) {
+                                Some(procedural::Generated { values, approx: String::new() })
+                            } else if ctx.opts.allow_approx {
                                 procedural::generate_scaled(procedural, ctx.w, ctx.h, ctx.opts.maps, &f.uv, &procedural::ProjSpec::of(f))
                             } else {
                                 None
@@ -1956,7 +2108,9 @@ fn mask_effects(effects: &[Effect], mut v: Scalar, l: &Layer, ctx: &mut Ctx, npx
                             }
                             match gen {
                                 Some(g) => {
-                                    ctx.approx.push(g.approx);
+                                    if !g.approx.is_empty() {
+                                        ctx.approx.push(g.approx);
+                                    }
                                     src = Some((Scalar::Map(g.values), *opacity));
                                 }
                                 None => {
@@ -2010,7 +2164,9 @@ fn mask_effects(effects: &[Effect], mut v: Scalar, l: &Layer, ctx: &mut Ctx, npx
                     && std::env::var_os("SHARD_MASK_FILTER_REPLACE").is_none();
                 let before = blended.then(|| buf.clone());
                 let t0 = std::time::Instant::now();
-                let mut done = if ctx.opts.allow_approx { procedural::filter(p, &mut buf, ctx.w, ctx.h) } else { None };
+                let own = native::apply(p, &mut buf, 1, ctx.w, ctx.h);
+                let is_own = own.is_some();
+                let mut done = if own.is_some() { own } else if ctx.opts.allow_approx { procedural::filter(p, &mut buf, ctx.w, ctx.h) } else { None };
                 // A filter without a native version (bevel_smooth, blur_slope...) runs in the Substance engine on the
                 // mask, at the largest size it renders, resampled back (a test pistol's `Cutline` bevel was dropped and
                 // the frame lost its raised parting line). SHARD_NO_MASK_ORACLE=1 keeps ignoring them.
@@ -2043,6 +2199,7 @@ fn mask_effects(effects: &[Effect], mut v: Scalar, l: &Layer, ctx: &mut Ctx, npx
                 }
                 let evaluated = done.is_some();
                 match done {
+                    Some(_) if is_own => {}
                     Some(d) => ctx.approx.push(d),
                     None => {
                         ctx.unreliable = true;
@@ -2140,12 +2297,7 @@ fn mask_effects(effects: &[Effect], mut v: Scalar, l: &Layer, ctx: &mut Ctx, npx
                         _ => None,
                     };
                     // the alpha of a textured brush (its graph rendered once; the plain round brush is analytic)
-                    let shape_img = match a.brush.shape.as_ref() {
-                        Some(p) if brush_shape_is_textured(p) && std::env::var_os("SHARD_BRUSH_ANALYTIC").is_none() => {
-                            ctx.opts.maps.render_graph(p, None, BRUSH_SHAPE_SIDE, BRUSH_SHAPE_SIDE, None)
-                        }
-                        _ => None,
-                    };
+                    let shape_img = brush_shape(&a.brush, ctx);
                     if std::env::var_os("SHARD_TRACE_STROKES").is_some() {
                         eprintln!(
                             "[paint] brush graph {:?} size {:.4} spacing {:.2} flow {:.2}: alpha image {}",
@@ -2488,9 +2640,25 @@ fn content_value(l: &Layer, bit: u32, n: usize, acc: &Image, ctx: &mut Ctx) -> O
         filter_layer: bool,
         result: &mut Option<(Content, f32)>,
     ) {
+        // a filter over painted content processes the values and keeps the coverage (put back once it is done)
+        let mut painted: Option<Arc<Vec<f32>>> = None;
+        let rewrap = |result: &mut Option<(Content, f32)>, painted: &mut Option<Arc<Vec<f32>>>| {
+            if let Some(cov) = painted.take() {
+                if let Some((Content::Map(img), op)) = result.take() {
+                    *result = Some((Content::Covered(img, cov), op));
+                }
+            }
+        };
         for e in effects {
+            rewrap(result, &mut painted);
             if !e.visible {
                 continue;
+            }
+            if matches!(e.kind, EffectKind::Filter { .. }) && matches!(result, Some((Content::Covered(..), _))) {
+                if let Some((Content::Covered(img, cov), op)) = result.take() {
+                    painted = Some(cov);
+                    *result = Some((Content::Map(img), op));
+                }
             }
             match &e.kind {
                 EffectKind::Fill(f) => {
@@ -2520,7 +2688,8 @@ fn content_value(l: &Layer, bit: u32, n: usize, acc: &Image, ctx: &mut Ctx) -> O
                                     }
                                     im
                                 };
-                                match ctx.anchors.get(&(*target, bit)).cloned() {
+                                let found = ctx.anchors.lock().unwrap().get(&(*target, bit)).cloned();
+                                match found {
                                     Some(img) if img.n == n => *result = Some((Content::Map(leveled((*img).clone())), *opacity)),
                                     Some(img) => {
                                         // component count differs (e.g. grey anchor into colour): replicate / average
@@ -2540,7 +2709,18 @@ fn content_value(l: &Layer, bit: u32, n: usize, acc: &Image, ctx: &mut Ctx) -> O
                                 // exact render by the Substance engine, else the graph's constant output, else a
                                 // native approximation (each step runs once: the render is the expensive part)
                                 let mut done = false;
-                                if ctx.opts.allow_approx && std::env::var_os("SHARD_NO_ORACLE").is_none() {
+                                if penumbra::is_graph_source(procedural) {
+                                    if let Some(img) = penumbra_map(f, bit, n, name, ctx) {
+                                        *result = Some((Content::Map(img), *opacity));
+                                    }
+                                    done = true;
+                                }
+                                if let Some(values) = native::generate(procedural, ctx.w, ctx.h) {
+                                    let data = values.iter().flat_map(|v| std::iter::repeat_n(*v, n)).collect();
+                                    *result = Some((Content::Map(Image { w: ctx.w, h: ctx.h, n, data }), *opacity));
+                                    done = true;
+                                }
+                                if !done && ctx.opts.allow_approx && std::env::var_os("SHARD_NO_ORACLE").is_none() {
                                     let spec = procedural::ProjSpec::of(f);
                                     if let Some(img) = rendered_content(procedural, bit, n, ctx, &f.uv, &spec) {
                                         ctx.approx.push(format!(
@@ -2600,7 +2780,7 @@ fn content_value(l: &Layer, bit: u32, n: usize, acc: &Image, ctx: &mut Ctx) -> O
                     // remember the content at this point for `reference` sources elsewhere
                     if let Some((c, _)) = result.as_ref() {
                         let img = match c {
-                            Content::Map(i) => i.clone(),
+                            Content::Map(i) | Content::Covered(i, _) => i.clone(),
                             Content::Const(v) => {
                                 let mut d = Vec::with_capacity((ctx.w * ctx.h) as usize * v.len());
                                 for _ in 0..ctx.w * ctx.h {
@@ -2615,6 +2795,15 @@ fn content_value(l: &Layer, bit: u32, n: usize, acc: &Image, ctx: &mut Ctx) -> O
                 // filters, levels and strokes only matter when they act on this channel
                 EffectKind::Levels(lv) if e.channels.is_empty() || e.channels.contains(bit) => {
                     match result.take() {
+                        Some((Content::Covered(mut img, cov), op)) => {
+                            let nn = img.n;
+                            for px in img.data.chunks_exact_mut(nn) {
+                                for (c, x) in px.iter_mut().enumerate() {
+                                    *x = lv.apply(*x, c);
+                                }
+                            }
+                            *result = Some((Content::Covered(img, cov), op));
+                        }
                         Some((Content::Const(v), op)) => {
                             let v = v.iter().enumerate().map(|(c, x)| lv.apply(*x, c)).collect();
                             *result = Some((Content::Const(v), op));
@@ -2632,7 +2821,7 @@ fn content_value(l: &Layer, bit: u32, n: usize, acc: &Image, ctx: &mut Ctx) -> O
                     }
                 }
                 EffectKind::Filter { procedural: Some(p) }
-                    if ctx.opts.allow_approx && (e.channels.is_empty() || e.channels.contains(bit)) =>
+                    if (ctx.opts.allow_approx || native::is_native(p)) && (e.channels.is_empty() || e.channels.contains(bit)) =>
                 {
                     // a filter processes the content built so far; a layer made only of filters (a
                     // "filter layer") processes everything already composited below. A filter inside a
@@ -2641,7 +2830,7 @@ fn content_value(l: &Layer, bit: u32, n: usize, acc: &Image, ctx: &mut Ctx) -> O
                         continue;
                     }
                     let (base, op) = match result.take() {
-                        Some((Content::Map(i), op)) => (i, op),
+                        Some((Content::Map(i), op)) | Some((Content::Covered(i, _), op)) => (i, op),
                         Some((Content::Const(v), op)) => {
                             let mut d = Vec::with_capacity((ctx.w * ctx.h) as usize * v.len());
                             for _ in 0..ctx.w * ctx.h {
@@ -2667,6 +2856,13 @@ fn content_value(l: &Layer, bit: u32, n: usize, acc: &Image, ctx: &mut Ctx) -> O
                     let nn = img.n;
                     // the filters reproduced natively skip the external renderer (one run per edit below them was
                     // ~0.8 s at 1024); SHARD_FILTER_ORACLE=1 sends them to it again
+                    if let Some(d) = native::apply(p, &mut img.data, nn, img.w, img.h) {
+                        if std::env::var_os("SHARD_TRACE_TIMING").is_some() {
+                            eprintln!("[time]     {d}");
+                        }
+                        *result = Some((Content::Map(img), op));
+                        continue;
+                    }
                     let native = procedural::native_filter(p) && std::env::var_os("SHARD_FILTER_ORACLE").is_none();
                     if !native && std::env::var_os("SHARD_NO_ORACLE").is_none() {
                         // a filter writes the graph output that belongs to this channel (finish_rough has
@@ -2805,6 +3001,23 @@ fn content_value(l: &Layer, bit: u32, n: usize, acc: &Image, ctx: &mut Ctx) -> O
                         ctx.notes.push(format!("{} effect on '{}'", effect_name(&e.kind), name));
                     }
                 }
+                EffectKind::Paint(a) | EffectKind::Eraser(a)
+                    if !a.strokes.is_empty() && (e.channels.is_empty() || e.channels.contains(bit)) && ctx.opts.strokes.is_some() =>
+                {
+                    let erase = matches!(e.kind, EffectKind::Eraser(_));
+                    // a paint action writes the channels it has a value for; an eraser removes every channel
+                    let value: Option<Vec<f32>> = a.color.iter().find_map(|s| match s {
+                        Source::Uniform { channels, color: Some(c), .. } if channels.contains(bit) => {
+                            Some(if n == 3 { c.to_vec() } else { vec![c[0]] })
+                        }
+                        _ => None,
+                    });
+                    if !erase && value.is_none() {
+                        continue;
+                    }
+                    let Some(cover) = paint_coverage(a, ctx) else { continue };
+                    *result = paint_over(result.take(), value.as_deref(), &cover, erase, n, ctx.w, ctx.h);
+                }
                 EffectKind::Paint(a) | EffectKind::Eraser(a) | EffectKind::Smudge(a) => {
                     if !a.strokes.is_empty() && (e.channels.is_empty() || e.channels.contains(bit)) {
                         ctx.notes.push(format!("paint strokes on '{}'", name));
@@ -2813,6 +3026,7 @@ fn content_value(l: &Layer, bit: u32, n: usize, acc: &Image, ctx: &mut Ctx) -> O
                 _ => {}
             }
         }
+        rewrap(result, &mut painted);
     }
     fn has_fill(es: &[Effect]) -> bool {
         es.iter().any(|e| match &e.kind {
@@ -2840,7 +3054,7 @@ fn content_value(l: &Layer, bit: u32, n: usize, acc: &Image, ctx: &mut Ctx) -> O
     let (notes0, approx0, log0) = (ctx.notes.len(), ctx.approx.len(), ctx.anchor_log.len());
     walk(&l.content, bit, n, &l.name, acc, ctx, filter_layer, &mut result);
     if let Some(k) = key {
-        let anchors = ctx.anchor_log[log0..].iter().filter_map(|k| ctx.anchors.get(k).map(|a| (*k, a.clone()))).collect();
+        let anchors = ctx.anchor_log[log0..].iter().filter_map(|k| ctx.anchors.lock().unwrap().get(k).map(|a| (*k, a.clone()))).collect();
         content_store::put(
             k,
             content_store::Entry {
@@ -2852,6 +3066,97 @@ fn content_value(l: &Layer, bit: u32, n: usize, acc: &Image, ctx: &mut Ctx) -> O
         );
     }
     result
+}
+
+/// Where the strokes of `a` go (0..1 per texel), the same for every channel: replayed once per action and size.
+fn paint_coverage(a: &shard_model::PaintAction, ctx: &Ctx) -> Option<Arc<Vec<f32>>> {
+    use std::hash::{Hash, Hasher};
+    type Memo = std::sync::Mutex<Vec<(u64, Arc<Vec<f32>>)>>;
+    static MEMO: std::sync::OnceLock<Memo> = std::sync::OnceLock::new();
+    let raster = ctx.opts.strokes?;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (debug_hash(a), ctx.w, ctx.h, raster.cache_token()).hash(&mut h);
+    let key = h.finish();
+    let memo = MEMO.get_or_init(Default::default);
+    if let Some(hit) = memo.lock().ok()?.iter().find(|(k, _)| *k == key) {
+        return Some(hit.1.clone());
+    }
+    let stencil = match &a.stencil {
+        Some(Stencil::Procedural(p)) => ctx.opts.maps.render_graph(p, None, 512, 512, None),
+        Some(Stencil::Bitmap { resource: Some(r) }) => ctx.opts.bitmaps.bitmap(r).map(|b| Arc::new(stencil_square(&b))),
+        _ => None,
+    };
+    let shape = brush_shape(&a.brush, ctx);
+    let mut buf = vec![0.0f32; (ctx.w * ctx.h) as usize];
+    raster.paint(a, &mut buf, ctx.w, ctx.h, 1.0, None, stencil.as_deref(), shape.as_deref());
+    if std::env::var_os("SHARD_TRACE_STROKES").is_some() {
+        eprintln!("[paint] coverage of {} strokes at {}x{}: {:.0} texels", a.strokes.len(), ctx.w, ctx.h, buf.iter().sum::<f32>());
+    }
+    let cover = Arc::new(buf);
+    // a paint layer holds one action per stroke: keep every coverage of the layers being painted (256 MB)
+    let mut m = memo.lock().ok()?;
+    m.push((key, cover.clone()));
+    while m.iter().map(|(_, c)| c.len() * 4).sum::<usize>() > 256 << 20 && m.len() > 1 {
+        m.remove(0);
+    }
+    Some(cover)
+}
+
+/// The layer content after a paint (towards `value`) or an eraser pass with coverage `cover`: over opaque content
+/// it mixes in place (an eraser leaves it partly transparent), over painted content the two coverages combine.
+fn paint_over(below: Option<(Content, f32)>, value: Option<&[f32]>, cover: &[f32], erase: bool, n: usize, w: u32, h: u32) -> Option<(Content, f32)> {
+    let npx = (w * h) as usize;
+    let opaque = |c: &Content| -> Image {
+        match c {
+            Content::Const(v) => Image::filled(w, h, &(0..n).map(|k| v[k.min(v.len() - 1)]).collect::<Vec<_>>()),
+            Content::Map(img) | Content::Covered(img, _) => img.clone(),
+        }
+    };
+    if erase {
+        return match below {
+            None => None,
+            Some((Content::Covered(img, cov), op)) => {
+                let cov: Vec<f32> = cov.iter().zip(cover).map(|(c, a)| c * (1.0 - a)).collect();
+                Some((Content::Covered(img, Arc::new(cov)), op))
+            }
+            Some((c, op)) => {
+                let img = opaque(&c);
+                Some((Content::Covered(img, Arc::new(cover.iter().map(|a| 1.0 - a).collect())), op))
+            }
+        };
+    }
+    let v = value?;
+    let at = |k: usize| v[k.min(v.len() - 1)];
+    match below {
+        None => {
+            let img = Image::filled(w, h, &(0..n).map(at).collect::<Vec<_>>());
+            Some((Content::Covered(img, Arc::new(cover.to_vec())), 1.0))
+        }
+        Some((Content::Covered(mut img, cov), op)) => {
+            let mut out = vec![0.0f32; npx];
+            for i in 0..npx {
+                let (c, a) = (cov[i], cover[i]);
+                let total = c + a - c * a;
+                out[i] = total;
+                for k in 0..n {
+                    let px = &mut img.data[i * n + k];
+                    *px = if total > 0.0 { (*px * c * (1.0 - a) + at(k) * a) / total } else { at(k) };
+                }
+            }
+            Some((Content::Covered(img, Arc::new(out)), op))
+        }
+        Some((c, op)) => {
+            let mut img = opaque(&c);
+            for i in 0..npx {
+                let a = cover[i];
+                for k in 0..n {
+                    let px = &mut img.data[i * n + k];
+                    *px += (at(k) - *px) * a;
+                }
+            }
+            Some((Content::Map(img), op))
+        }
+    }
 }
 
 /// Key of what layer `l` writes on `bit`, or `None` when it cannot be kept: no identity for the mesh maps and
@@ -2878,7 +3183,8 @@ fn content_key(l: &Layer, bit: u32, n: usize, ctx: &Ctx, filter_layer: bool) -> 
     let mut refs = Vec::new();
     effect_refs(&l.content, &mut refs);
     for uid in refs {
-        ctx.anchors.get(&(uid, bit)).map(|a| image_fingerprint(a)).hash(&mut h);
+        let found = ctx.anchors.lock().unwrap().get(&(uid, bit)).cloned();
+        found.map(|a| image_fingerprint(&a)).hash(&mut h);
     }
     Some(h.finish())
 }
@@ -3234,7 +3540,7 @@ fn apply_layer(l: &Layer, bit: u32, acc: &mut Image, ctx: &mut Ctx) {
             Some((Content::Const(v), sop)) => {
                 eprintln!("  [content bit {bit}] '{}' {} op {:.2} mask mean {:.3}: const {:.4} @ {:.2}", l.name, mode.name(), op, mean_mask, v[0], sop)
             }
-            Some((Content::Map(img), sop)) => {
+            Some((Content::Map(img), sop)) | Some((Content::Covered(img, _), sop)) => {
                 let vals: Vec<f32> = img.data.iter().step_by(img.n).copied().collect();
                 let mean = vals.iter().sum::<f32>() / vals.len() as f32;
                 let var = vals.iter().map(|x| (x - mean) * (x - mean)).sum::<f32>() / vals.len() as f32;
@@ -3259,6 +3565,7 @@ fn apply_layer(l: &Layer, bit: u32, acc: &mut Image, ctx: &mut Ctx) {
             match &content {
                 Some((Content::Const(v), s)) => format!("const{:?}@{}", v, s),
                 Some((Content::Map(_), s)) => format!("map@{}", s),
+                Some((Content::Covered(..), s)) => format!("painted@{}", s),
                 None => "none".into(),
             }
         );
@@ -3269,7 +3576,7 @@ fn apply_layer(l: &Layer, bit: u32, acc: &mut Image, ctx: &mut Ctx) {
             || std::env::var("SHARD_BLEND_SRGB_BITS").is_ok_and(|v| v.split(',').any(|x| x.trim().parse::<u32>().ok() == Some(bit)));
         let t_blend = std::time::Instant::now();
         let mut on_gpu = false;
-        if ctx.gpu.is_some() && !srgb_blend {
+        if ctx.gpu.is_some() && !srgb_blend && !matches!(content, Content::Covered(..)) {
             let t_key = std::time::Instant::now();
             let filter_layer = std::env::var_os("SHARD_FILTER_ON_ACC").is_some() || !effects_have_fill(&l.content);
             let src_key = if reads_stack { None } else { content_key(l, bit, n, ctx, filter_layer) };
@@ -3288,7 +3595,7 @@ fn apply_layer(l: &Layer, bit: u32, acc: &mut Image, ctx: &mut Ctx) {
             }
             let src = match &content {
                 Content::Const(v) => GpuSrc::Const(v),
-                Content::Map(img) => GpuSrc::Map(img),
+                Content::Map(img) | Content::Covered(img, _) => GpuSrc::Map(img),
             };
             let w = match &m {
                 Scalar::Const(c) => GpuWeight::Const(*c),
@@ -3302,10 +3609,14 @@ fn apply_layer(l: &Layer, bit: u32, acc: &mut Image, ctx: &mut Ctx) {
         let (content, m) = (&content, &m);
         let content_at = |i: usize, c: usize| match content {
             Content::Const(v) => v[c.min(v.len() - 1)],
-            Content::Map(img) => img.data[i * n + c],
+            Content::Map(img) | Content::Covered(img, _) => img.data[i * n + c],
+        };
+        let cover_at = |i: usize| match content {
+            Content::Covered(_, cov) => cov[i],
+            _ => 1.0,
         };
         if !on_gpu { for_texels(acc, ctx.alpha.as_mut(), |i, px, pa| {
-            let a = (op * sop * m.at(i)).clamp(0.0, 1.0);
+            let a = (op * sop * m.at(i) * cover_at(i)).clamp(0.0, 1.0);
             if a <= 0.0 {
                 return;
             }
@@ -3358,7 +3669,7 @@ fn apply_layer(l: &Layer, bit: u32, acc: &mut Image, ctx: &mut Ctx) {
                     m.at((y * acc.w + x) as usize),
                     match &content {
                         Content::Const(v) => v[0],
-                        Content::Map(img) => img.data[i],
+                        Content::Map(img) | Content::Covered(img, _) => img.data[i],
                     },
                     acc.data[i]
                 );

@@ -6,6 +6,9 @@ use crate::paint::{PaintTexture, Rect4};
 use bytemuck::{Pod, Zeroable};
 use wgpu::util::DeviceExt;
 
+mod preview;
+pub use preview::{Preview, PreviewLook, Shape};
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct Uniforms {
@@ -128,6 +131,8 @@ struct SetGpu {
 pub struct Renderer {
     /// The GPU and graphics API in use, for the status bar ("NVIDIA GeForce RTX 4070 · vulkan").
     pub adapter_label: String,
+    /// Presentation modes the window surface supports (empty when headless).
+    pub present_modes: Vec<wgpu::PresentMode>,
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     pipeline: wgpu::RenderPipeline,
@@ -915,6 +920,7 @@ impl Renderer {
             let i = adapter.get_info();
             format!("{} · {}", i.name, i.backend.to_str())
         };
+        let present_modes = surface.map(|s| s.get_capabilities(&adapter).present_modes).unwrap_or_default();
         // MSAA other than 1x / 4x (the counts WebGPU guarantees) needs the adapter-specific format features; without
         // them a 2x / 8x target is a validation error (it crashed the app when 8x was picked)
         let specific = adapter.features() & wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES;
@@ -1198,6 +1204,7 @@ impl Renderer {
             isolate: None,
             hidden: 0,
             adapter_label,
+            present_modes,
             view: None,
         };
         if r.device.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
@@ -1522,7 +1529,16 @@ impl Renderer {
 
     /// Push pending changes of all paint targets to the GPU.
     pub fn sync_textures(&mut self, texs: &mut [PaintTexture]) {
+        let mix = shard_compose::NormalMix::default();
+        let fits = |tex: &wgpu::Texture, w: u32, h: u32| tex.width() == w && tex.height() == h;
         for (i, t) in texs.iter_mut().enumerate() {
+            t.update_relief_normal(&mix);
+            if let (Some(n), Some(s)) = (t.normal.as_mut(), self.sets.get(i)) {
+                n.full |= !fits(&s.nrm, n.w, n.h) && n.dirty.is_some();
+            }
+            if let (Some(a), Some(s)) = (t.aux.as_mut(), self.sets.get(i)) {
+                a.full |= !fits(&s.aux, a.w, a.h) && a.dirty.is_some();
+            }
             let want = t.gpu_dims();
             let size_ok = self.sets.get(i).map(|s| s.size) == Some(want);
             if t.full_dirty || !size_ok {
@@ -1531,6 +1547,41 @@ impl Renderer {
                 self.upload_rect(i, t, r);
             }
             t.clear_dirty();
+            if let Some(n) = t.normal.as_mut() {
+                if n.full {
+                    self.set_normal(i, n.w, n.h, &n.live);
+                    n.full = false;
+                    n.dirty = None;
+                } else if let Some(r) = n.dirty.take() {
+                    let mut rows = Vec::with_capacity(((r.x1 - r.x0) * (r.y1 - r.y0) * 4) as usize);
+                    for y in r.y0..r.y1 {
+                        let s = ((y * n.w + r.x0) * 4) as usize;
+                        rows.extend_from_slice(&n.live[s..s + ((r.x1 - r.x0) * 4) as usize]);
+                    }
+                    if let Some(s) = self.sets.get(i) {
+                        self.write_tex(&s.nrm, r.x0, r.y0, r.x1 - r.x0, r.y1 - r.y0, &rows);
+                        self.generate_mips(&s.nrm);
+                    }
+                }
+            }
+            if let Some(a) = t.aux.as_mut() {
+                if a.full {
+                    self.set_aux(i, a.w, a.h, &a.data);
+                    a.full = false;
+                    a.dirty = None;
+                } else if let Some(r) = a.dirty.take() {
+                    let (x1, y1) = (r.x1.min(a.w), r.y1.min(a.h));
+                    let mut rows = Vec::with_capacity(((x1 - r.x0) * (y1 - r.y0) * 4) as usize);
+                    for y in r.y0..y1 {
+                        let s = ((y * a.w + r.x0) * 4) as usize;
+                        rows.extend_from_slice(&a.data[s..s + ((x1 - r.x0) * 4) as usize]);
+                    }
+                    if let Some(s) = self.sets.get(i) {
+                        self.write_tex(&s.aux, r.x0, r.y0, x1 - r.x0, y1 - r.y0, &rows);
+                        self.generate_mips(&s.aux);
+                    }
+                }
+            }
         }
     }
 

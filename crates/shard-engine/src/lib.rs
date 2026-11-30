@@ -8,6 +8,9 @@
 //! * [`mesh`], [`strokes`], [`bitmaps`], [`raster`]: supporting data and image operations.
 
 pub mod bitmaps;
+pub mod bake;
+pub mod chimera;
+pub mod mesh_import;
 pub mod compose;
 pub mod measure;
 pub mod mesh;

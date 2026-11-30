@@ -37,6 +37,30 @@ pub struct Request {
     pub label: String,
 }
 
+/// Hash of a byte string (the archive of a graph).
+pub fn hash_bytes(b: &[u8]) -> u64 {
+    hash_of(&[b])
+}
+
+/// Hash of everything that influences a render.
+pub fn request_key(req: &Request) -> u64 {
+    let output = req.output.as_deref();
+    let mut parts: Vec<Vec<u8>> = vec![req.sbsar.len().to_be_bytes().to_vec()];
+    parts.push(hash_of(&[&req.sbsar]).to_be_bytes().to_vec());
+    parts.push(output.unwrap_or("").as_bytes().to_vec());
+    parts.push(req.size_log2.to_be_bytes().to_vec());
+    let mut values = req.values.clone();
+    values.sort();
+    for (k, v) in &values {
+        parts.push(format!("{k}={v}").into_bytes());
+    }
+    for (k, img) in &req.inputs {
+        parts.push(format!("{k}:{:016x}", image_hash_shared(img)).into_bytes());
+    }
+    let refs: Vec<&[u8]> = parts.iter().map(|v| v.as_slice()).collect();
+    hash_of(&refs)
+}
+
 pub struct Oracle {
     exe: PathBuf,
     cache: PathBuf,
@@ -88,7 +112,7 @@ impl MemCache {
 /// Hash of an image input by identity: the baked mesh maps are the same `Arc` for every request of a compose
 /// and hashing a million floats per request added up. The weak pointer keeps the address from being reused
 /// by another image while the entry exists.
-fn image_hash_shared(img: &Arc<Image>) -> u64 {
+pub(crate) fn image_hash_shared(img: &Arc<Image>) -> u64 {
     static MEMO: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<usize, (std::sync::Weak<Image>, u64)>>> =
         std::sync::OnceLock::new();
     let memo = MEMO.get_or_init(Default::default);
@@ -200,7 +224,7 @@ fn image_hash(img: &Image) -> u64 {
     h.finish()
 }
 
-fn write_png16(path: &Path, img: &Image) -> Result<(), String> {
+pub fn write_png16(path: &Path, img: &Image) -> Result<(), String> {
     let (color, n) = match img.n {
         1 => (png::ColorType::Grayscale, 1),
         2 => (png::ColorType::GrayscaleAlpha, 2),
@@ -270,6 +294,19 @@ impl Oracle {
     }
 
     /// [`Self::render`] without copying: renders are cached decoded, in memory, within a budget.
+    /// The render of `req` when it is already in memory or in the disk cache (nothing is run).
+    pub fn cached(&self, req: &Request) -> Option<Arc<Image>> {
+        let key = self.request_key(req);
+        if let Some(hit) = self.mem.lock().ok().and_then(|mut m| m.get(key)) {
+            return Some(hit);
+        }
+        let img = Arc::new(read_png(&self.cache.join(format!("r{key:016x}.png"))).ok()?);
+        if let Ok(mut m) = self.mem.lock() {
+            m.put(key, img.clone());
+        }
+        Some(img)
+    }
+
     pub fn render_shared(&self, req: &Request) -> Option<Arc<Image>> {
         let key = self.request_key(req);
         if let Some(hit) = self.mem.lock().ok().and_then(|mut m| m.get(key)) {
@@ -284,21 +321,7 @@ impl Oracle {
 
     /// Hash of everything that influences the render (the name of its file in the disk cache).
     fn request_key(&self, req: &Request) -> u64 {
-        let output = req.output.as_deref();
-        let mut parts: Vec<Vec<u8>> = vec![req.sbsar.len().to_be_bytes().to_vec()];
-        parts.push(hash_of(&[&req.sbsar]).to_be_bytes().to_vec());
-        parts.push(output.unwrap_or("").as_bytes().to_vec());
-        parts.push(req.size_log2.to_be_bytes().to_vec());
-        let mut values = req.values.clone();
-        values.sort();
-        for (k, v) in &values {
-            parts.push(format!("{k}={v}").into_bytes());
-        }
-        for (k, img) in &req.inputs {
-            parts.push(format!("{k}:{:016x}", image_hash_shared(img)).into_bytes());
-        }
-        let refs: Vec<&[u8]> = parts.iter().map(|v| v.as_slice()).collect();
-        hash_of(&refs)
+        request_key(req)
     }
 
     fn render_disk(&self, req: &Request, key: u64) -> Option<Image> {

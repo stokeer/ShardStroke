@@ -51,7 +51,8 @@ impl Camera {
 pub const TEX_SIZE: u32 = 1024;
 
 pub struct Scene {
-    pub mesh: Mesh,
+    /// Shared with the background compositions (a job takes a reference, not a copy of the mesh).
+    pub mesh: std::sync::Arc<Mesh>,
     /// One paint target per texture set (material); `mesh.tri_mat` selects the set of a triangle.
     pub texs: Vec<PaintTexture>,
     pub brush: Brush,
@@ -67,12 +68,50 @@ pub struct Scene {
     pub hidden_sets: u32,
     /// The only texture set shown (Alt+Q / the isolate button); the brush sees only it too.
     pub isolated: Option<usize>,
+    stamp_rng: u64,
+    /// Pen pressure of the current input (1 for a mouse), and the one at the previous stamp of the stroke.
+    pub pressure: f32,
+    stamp_pressure: f32,
+    /// What a stroke shows while it is painted: the colour overlay, and roughness / metallic in the shading map.
+    pub live_color: bool,
+    pub live_aux: bool,
+    pub live_height: bool,
+    /// The brush's alpha image for the live preview, and the brush alpha it was made for.
+    alpha_img: Option<(Option<&'static str>, [f32; 3], std::sync::Arc<Vec<f32>>, u32)>,
+}
+
+const PREVIEW_ALPHA_SIDE: u32 = 128;
+
+/// The alpha's square picture for the live preview and its side.
+pub(crate) fn preview_alpha_image(b: &Brush) -> Option<(Vec<f32>, u32)> {
+    let id = b.alpha?;
+    if let Some(path) = id.strip_prefix("file:") {
+        let img = shard_engine::bitmaps::read_image_file(std::path::Path::new(path))?;
+        let sq = shard_compose::stencil_square(&img);
+        return Some((sq.data, sq.w));
+    }
+    Some((shard_compose::native::alpha(&b.alpha_procedural()?, PREVIEW_ALPHA_SIDE)?, PREVIEW_ALPHA_SIDE))
+}
+
+/// Bilinear sample of a square alpha at `(u, v)` in 0..1 (v down); nothing outside it.
+fn sample_alpha(img: &[f32], n: u32, u: f32, v: f32) -> f32 {
+    if !(0.0..1.0).contains(&u) || !(0.0..1.0).contains(&v) {
+        return 0.0;
+    }
+    let (x, y) = (u * n as f32 - 0.5, v * n as f32 - 0.5);
+    let (x0, y0) = (x.floor(), y.floor());
+    let (fx, fy) = (x - x0, y - y0);
+    let g = |xi: i64, yi: i64| if xi < 0 || yi < 0 || xi >= n as i64 || yi >= n as i64 { 0.0 } else { img[(yi * n as i64 + xi) as usize] };
+    let (xi, yi) = (x0 as i64, y0 as i64);
+    let top = g(xi, yi) * (1.0 - fx) + g(xi + 1, yi) * fx;
+    let bottom = g(xi, yi + 1) * (1.0 - fx) + g(xi + 1, yi + 1) * fx;
+    top * (1.0 - fy) + bottom * fy
 }
 
 impl Scene {
     pub fn new() -> Self {
         Self {
-            mesh: Mesh::uv_sphere(48, 96),
+            mesh: std::sync::Arc::new(Mesh::uv_sphere(48, 96)),
             texs: vec![PaintTexture::new(TEX_SIZE, TEX_SIZE)],
             brush: Brush::default(),
             tool: Tool::Paint,
@@ -82,6 +121,13 @@ impl Scene {
             active_set: 0,
             hidden_sets: 0,
             isolated: None,
+            stamp_rng: 1,
+            pressure: 1.0,
+            stamp_pressure: 1.0,
+            live_color: true,
+            live_aux: false,
+            live_height: false,
+            alpha_img: None,
         }
     }
 
@@ -104,6 +150,16 @@ impl Scene {
 
     /// Start recording the active set's tiles for undo.
     pub fn begin_stroke(&mut self) {
+        self.stamp_rng = 0x9E37_79B9_7F4A_7C15;
+        self.stamp_pressure = self.pressure;
+        if let Some(t) = self.texs.get_mut(self.active_set) {
+            if self.live_aux {
+                t.ensure_live_aux();
+            }
+            if self.live_height {
+                t.ensure_relief();
+            }
+        }
         if let Some(t) = self.texs.get_mut(self.active_set) {
             t.begin_stroke();
         }
@@ -147,7 +203,7 @@ impl Scene {
             return Err("project has no readable scene mesh".into());
         }
         let n = scene.meshes.len();
-        self.mesh = Mesh::from_scene(&scene);
+        self.mesh = std::sync::Arc::new(Mesh::from_scene(&scene));
         // the scene keeps Painter's own coordinates: the camera looks at its centre from a distance that frames it
         let (centre, radius) = self.mesh.bounds();
         self.cam.target = centre;
@@ -164,7 +220,12 @@ impl Scene {
     }
 
     pub fn load_mesh(&mut self, path: &Path) -> Result<(), String> {
-        self.mesh = Mesh::load_obj(path)?;
+        let obj = path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("obj"));
+        self.mesh = std::sync::Arc::new(match shard_engine::mesh_import::load_mesh(path) {
+            Ok(m) => m,
+            Err(_) if obj => Mesh::load_obj(path)?,
+            Err(e) => return Err(e),
+        });
         self.mesh_path = Some(path.to_path_buf());
         self.mesh_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("mesh").to_string();
         self.reset_texture_sets();
@@ -179,20 +240,37 @@ impl Scene {
         let diam_ndc = 2.0 * self.brush.radius / (vp_px.1 * 0.5).max(1.0);
         let step = (diam_ndc * self.brush.spacing / 100.0).max(1e-4);
         let mut pts = Vec::new();
+        let (p0, p1) = (self.stamp_pressure, self.pressure);
+        let heading = prev.map_or(0.0, |p| (ndc.y - p.y).atan2((ndc.x - p.x) * aspect));
         match prev {
             Some(p) => {
                 let d = ndc - p;
                 let len = Vec2::new(d.x * aspect, d.y).length();
                 let n = (len / step).ceil().clamp(1.0, 400.0) as u32;
                 for i in 1..=n {
-                    pts.push(p + d * (i as f32 / n as f32));
+                    let t = i as f32 / n as f32;
+                    pts.push((p + d * t, p0 + (p1 - p0) * t));
                 }
             }
-            None => pts.push(ndc),
+            None => pts.push((ndc, p1)),
         }
+        self.stamp_pressure = p1;
         let mut any = false;
-        for p in pts {
-            any |= self.stamp_ndc(aspect, vp_px, p);
+        let b = self.brush;
+        for (p, press) in pts {
+            let r = [self.next_random(), self.next_random(), self.next_random(), self.next_random()];
+            let press = press.clamp(0.0, 1.0);
+            let size_press = if b.pressure_size { b.size_min + (1.0 - b.size_min) * press } else { 1.0 };
+            let flow_press = if b.pressure_flow { b.flow_min + (1.0 - b.flow_min) * press } else { 1.0 };
+            let size = (1.0 - b.size_jitter.clamp(0.0, 1.0) * r[0]) * size_press;
+            let flow = (1.0 - b.flow_jitter.clamp(0.0, 1.0) * r[1]) * flow_press;
+            let j = b.position_jitter * diam_ndc * size;
+            let p = p + Vec2::new((2.0 * r[2] - 1.0) * j / aspect.max(1e-4), (2.0 * r[3] - 1.0) * j);
+            let mut angle = (b.angle + b.angle_jitter * (2.0 * self.next_random() - 1.0)).to_radians();
+            if b.follow_path {
+                angle += heading;
+            }
+            any |= self.stamp_ndc(aspect, vp_px, p, size, flow, angle);
         }
         if any || prev.is_some() {
             Some(ndc)
@@ -201,27 +279,51 @@ impl Scene {
         }
     }
 
-    fn stamp_ndc(&mut self, aspect: f32, vp_px: (f32, f32), ndc: Vec2) -> bool {
+    fn next_random(&mut self) -> f32 {
+        let x = &mut self.stamp_rng;
+        *x ^= *x >> 12;
+        *x ^= *x << 25;
+        *x ^= *x >> 27;
+        (x.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 40) as f32 / (1u64 << 24) as f32
+    }
+
+    fn stamp_ndc(&mut self, aspect: f32, vp_px: (f32, f32), ndc: Vec2, size: f32, flow: f32, angle: f32) -> bool {
         let (o, d) = self.cam.ray(aspect, ndc);
         let Some(hit) = self.hit(o, d) else { return false };
         let eye = self.cam.eye();
         let dist = (hit.point - eye).length();
         let world_per_px = 2.0 * (self.cam.fov.clamp(5.0, 120.0).to_radians() * 0.5).tan() * dist / vp_px.1.max(1.0);
-        let r = (self.brush.radius * world_per_px).max(1e-5);
-        self.stamp_surface(hit.point, r, d);
+        let r = (self.brush.radius * size * world_per_px).max(1e-5);
+        self.stamp_surface(hit.point, r, d, flow, angle);
         true
     }
 
     /// Rasterize every triangle near `centre` into texture space; texels whose 3D position lies
     /// within `r` of `centre` (and that face the viewer) receive paint.
-    fn stamp_surface(&mut self, centre: Vec3, r: f32, view_dir: Vec3) {
+    fn preview_alpha(&mut self) -> Option<(std::sync::Arc<Vec<f32>>, u32)> {
+        let b = &self.brush;
+        b.alpha?;
+        if !self.alpha_img.as_ref().is_some_and(|(id, params, ..)| *id == b.alpha && *params == b.alpha_params) {
+            let (img, side) = preview_alpha_image(b)?;
+            self.alpha_img = Some((b.alpha, b.alpha_params, std::sync::Arc::new(img), side));
+        }
+        self.alpha_img.as_ref().map(|a| (a.2.clone(), a.3))
+    }
+
+    fn stamp_surface(&mut self, centre: Vec3, r: f32, view_dir: Vec3, flow: f32, angle: f32) {
         let brush = self.brush;
         let tool = self.tool;
-        let r2 = r * r;
+        let alpha = self.preview_alpha();
+        let forward = (self.cam.target - self.cam.eye()).normalize_or_zero();
+        let right = forward.cross(Vec3::Y).normalize_or_zero();
+        let up = right.cross(forward);
+        let (sa, ca) = angle.sin_cos();
+        let reach = if alpha.is_some() { r * std::f32::consts::SQRT_2 } else { r };
+        let r2 = reach * reach;
         // dirty rectangle per texture set
         let mut bbs: Vec<(u32, u32, u32, u32)> = vec![(u32::MAX, u32::MAX, 0, 0); self.texs.len()];
         let mut tris = Vec::new();
-        self.mesh.query_sphere(centre, r, |t| tris.push(t));
+        self.mesh.query_sphere(centre, reach, |t| tris.push(t));
         let verts = &self.mesh.vertices;
         for ti in tris {
             let set = (self.mesh.tri_mat[ti] as usize).min(self.texs.len() - 1);
@@ -265,11 +367,28 @@ impl Scene {
                     if n.dot(view_dir) >= 0.0 {
                         continue; // facing away from the viewer
                     }
-                    let a = crate::paint::falloff(d2.sqrt() / r, brush.hardness) * brush.flow * brush.opacity;
+                    let shape = match &alpha {
+                        None => crate::paint::falloff(d2.sqrt() / r, brush.hardness),
+                        Some((img, side)) => {
+                            let off = pos - centre;
+                            let (x, y) = (off.dot(right), off.dot(up));
+                            let (xr, yr) = (x * ca + y * sa, -x * sa + y * ca);
+                            sample_alpha(img, *side, 0.5 + xr / (2.0 * r), 0.5 - yr / (2.0 * r))
+                        }
+                    };
+                    let a = shape * brush.flow * flow * brush.opacity;
                     if a <= 0.0 {
                         continue;
                     }
-                    self.texs[set].blend_texel(x as u32, y as u32, a.clamp(0.0, 1.0), brush.color, tool);
+                    if self.live_color {
+                        self.texs[set].blend_texel(x as u32, y as u32, a.clamp(0.0, 1.0), brush.color, tool);
+                    }
+                    if self.live_aux {
+                        self.texs[set].blend_aux(x as u32, y as u32, a.clamp(0.0, 1.0), brush.roughness, brush.metallic);
+                    }
+                    if let (true, Some(v)) = (self.live_height, brush.height) {
+                        self.texs[set].blend_height(x as u32, y as u32, a.clamp(0.0, 1.0), v);
+                    }
                     let bb = &mut bbs[set];
                     bb.0 = bb.0.min(x as u32);
                     bb.1 = bb.1.min(y as u32);

@@ -6,8 +6,8 @@
 //! `.spp` or the mesh the session started from, referenced by path: opening a `.shard` opens the base and
 //! applies the edits.
 //!
-//! Container: a ZIP archive (deflate) with `manifest.json`, `document.json`, `view.json` and
-//! `paint/<set>.png`. Writing is atomic (temp file, then rename), so a crash never corrupts a project.
+//! Container: a ZIP archive (deflate) with `manifest.json`, `document.json`, `view.json`, `graphs.json` (the
+//! material graphs; absent in older projects) and `paint/<set>.png`. Writing is atomic (temp file, then rename), so a crash never corrupts a project.
 //! `manifest.version` is bumped on incompatible changes; readers refuse newer versions.
 
 use std::io::{Read, Write};
@@ -66,6 +66,7 @@ pub struct ProjectFile {
     pub overlays: Vec<PaintOverlay>,
     /// Session state owned by the app (camera, brush...), opaque here.
     pub view: serde_json::Value,
+    pub graphs: Vec<shard_model::penumbra::MaterialGraph>,
 }
 
 impl Base {
@@ -162,6 +163,9 @@ pub fn save(path: &Path, p: &ProjectFile) -> Result<(), String> {
         put("manifest.json", &serde_json::to_vec_pretty(&p.manifest).map_err(|e| e.to_string())?)?;
         put("document.json", &serde_json::to_vec(&p.sets).map_err(|e| e.to_string())?)?;
         put("view.json", &serde_json::to_vec_pretty(&p.view).map_err(|e| e.to_string())?)?;
+        if !p.graphs.is_empty() {
+            put("graphs.json", &serde_json::to_vec(&p.graphs).map_err(|e| e.to_string())?)?;
+        }
         for o in &p.overlays {
             put(&format!("paint/{}.png", o.set), &encode_png(o.w, o.h, &o.rgba)?)?;
         }
@@ -188,6 +192,10 @@ pub fn load(path: &Path) -> Result<ProjectFile, String> {
     }
     let sets: Vec<SetDoc> = serde_json::from_slice(&read("document.json")?).map_err(|e| format!("document: {e}"))?;
     let view = read("view.json").ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(serde_json::Value::Null);
+    let graphs = match read("graphs.json") {
+        Ok(b) => serde_json::from_slice(&b).map_err(|e| format!("graphs: {e}"))?,
+        Err(_) => Vec::new(),
+    };
     let mut overlays = Vec::new();
     for set in 0..sets.len() {
         if let Ok(b) = read(&format!("paint/{set}.png")) {
@@ -219,7 +227,7 @@ pub fn load(path: &Path) -> Result<ProjectFile, String> {
         walk(&s.layers, &mut max);
     }
     shard_model::reserve_uids(max + 1);
-    Ok(ProjectFile { manifest, sets, overlays, view })
+    Ok(ProjectFile { manifest, sets, overlays, view, graphs })
 }
 
 #[cfg(test)]
@@ -275,6 +283,7 @@ mod tests {
                             Source::Reference { channels: ChannelSet(1), opacity: 1.0, target: 99, levels: None },
                         ],
                         projector: None,
+                        graph: None,
                     }),
                 },
                 Effect {
@@ -341,6 +350,13 @@ mod tests {
             sets: sets.clone(),
             overlays: vec![PaintOverlay { set: 0, w: 8, h: 4, rgba: rgba.clone() }],
             view: serde_json::json!({"camera": [0.6, 0.35, 4.4]}),
+            graphs: vec![{
+                let mut g = shard_model::penumbra::MaterialGraph::new(7, "rust");
+                let (a, b) = (g.add("clouds", [10.0, 20.0]), g.add("out_roughness", [200.0, 20.0]));
+                g.connect(a, b, 0);
+                g.node_mut(a).unwrap().params.insert("scale".into(), Tweak::Float(12.0));
+                g
+            }],
         };
         save(&path, &pf).unwrap();
         let back = load(&path).unwrap();
@@ -348,6 +364,7 @@ mod tests {
         assert_eq!(back.sets, sets);
         assert_eq!(back.overlays, pf.overlays);
         assert_eq!(back.view["camera"][1], 0.35);
+        assert_eq!(back.graphs, pf.graphs);
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -368,6 +385,7 @@ mod tests {
             sets: vec![],
             overlays: vec![],
             view: serde_json::Value::Null,
+            graphs: vec![],
         };
         save(&path, &pf).unwrap();
         assert!(load(&path).unwrap_err().contains("newer"));

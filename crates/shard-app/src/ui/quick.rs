@@ -304,7 +304,7 @@ impl AppState {
         let frame = egui::Frame::new()
             .fill(theme::PANEL_ALT)
             .stroke(Stroke::new(theme::WINDOW_STROKE, theme::BORDER_STRONG))
-            .corner_radius(theme::RADIUS_CARD)
+            .corner_radius(theme::radius_card())
             .inner_margin(egui::Margin::same(10))
             .shadow(egui::epaint::Shadow { offset: [0, 10], blur: 32, spread: 0, color: Color32::from_black_alpha(150) });
         let mut close = false;

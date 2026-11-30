@@ -263,6 +263,7 @@ impl PreviewLoader {
                 if tx.send((key, msg)).is_err() {
                     return;
                 }
+                crate::wake();
             });
         }
         Self { q, frame, rx }

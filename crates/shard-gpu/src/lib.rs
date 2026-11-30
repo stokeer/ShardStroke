@@ -5,6 +5,8 @@
 //! First step: the leaf blend (constant or map content, constant or map mask, optional coverage of an
 //! isolated group). Content and masks are uploaded once and kept by key, so an edit re-sends only what changed.
 
+pub mod filters;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -413,7 +415,7 @@ impl shard_compose::GpuSession for Session<'_> {
         }
         let gpu = &self.c.gpu;
         let trace = std::env::var_os("SHARD_TRACE_GPU").is_some();
-        let mut keep = |key: Option<u64>, salt: u64, data: &[f32]| -> Arc<wgpu::Buffer> {
+        let keep = |key: Option<u64>, salt: u64, data: &[f32]| -> Arc<wgpu::Buffer> {
             let t = std::time::Instant::now();
             let hit = key.is_some_and(|k| self.c.resident.lock().unwrap().map.contains_key(&(k ^ salt)));
             let r = match key {

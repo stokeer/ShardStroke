@@ -292,7 +292,7 @@ impl AppState {
     /// The content; true when an action closes the screen.
     fn start_body(&mut self, ui: &mut egui::Ui, p: &egui::Painter, full: Rect) -> bool {
         let mut close = false;
-        let t = if theme::heavy() { ui.input(|i| i.time) as f32 } else { 0.0 };
+        let t = if theme::animation() == 2 { ui.input(|i| i.time) as f32 } else { 0.0 };
         // ---- left: the shard under the gradient, the name rolling behind it
         let left = Rect::from_min_size(full.min, vec2((full.width() * 0.34).max(340.0), full.height()));
         p.rect_filled(left, 0.0, theme::PANEL);
@@ -313,7 +313,7 @@ impl AppState {
             let line = unit.repeat(10);
             let reach = art.size().length();
             let rows = (reach / 34.0) as i32 + 2;
-            let col = Color32::from_rgb(48, 43, 64);
+            let col = w::mix(Color32::from_rgb(44, 44, 46), theme::accent(), 0.12);
             for k in -rows / 2..=rows / 2 {
                 let phase = (t * 22.0 + k as f32 * seg * 0.37).rem_euclid(seg);
                 let start = art.center() + n * (k as f32 * 34.0) - d * (reach * 0.5 + seg) + d * phase;
@@ -321,9 +321,10 @@ impl AppState {
                 cp.add(egui::epaint::TextShape::new(start, g, col).with_angle(a));
             }
         }
-        shard(p, art.center(), art.height().min(art.width()) * 0.5, Color32::from_rgb(76, 34, 140), base);
+        shard(p, art.center(), art.height().min(art.width()) * 0.5, w::mix(base, theme::accent(), 0.65), base);
         // the gradient lies over the text and the shard
-        vgrad(p, art, Color32::from_rgba_unmultiplied(42, 32, 68, 90), Color32::from_rgba_unmultiplied(21, 21, 23, 170));
+        let top = w::mix(Color32::from_rgb(26, 26, 26), theme::accent(), 0.2);
+        vgrad(p, art, Color32::from_rgba_unmultiplied(top.r(), top.g(), top.b(), 90), Color32::from_rgba_unmultiplied(21, 21, 23, 170));
         // the app's name: the one text not in the pixel font
         p.text(pos2(left.min.x + 22.0, left.max.y - 82.0), Align2::LEFT_TOP, "SHARDSTROKE", FontId::new(26.0, egui::FontFamily::Name("title".into())), theme::TEXT);
         txt(p, pos2(left.min.x + 22.0, left.max.y - 38.0), Align2::LEFT_CENTER, "MATERIAL AUTHORING + 3D TEXTURING", 10.0, theme::TEXT_DIM);
@@ -369,7 +370,7 @@ impl AppState {
         let bw = (right.width() - 3.0 * 12.0) / 4.0;
         let actions: [(Icon, &str, &str, bool); 4] = [
             (Icon::Folder, "OPEN", "CTRL+O", true),
-            (Icon::Cube, "IMPORT MESH", "", true),
+            (Icon::Cube, "NEW PROJECT", "CTRL+N", true),
             (Icon::Grid, "FROM TEMPLATE", "", false),
             (Icon::Sliders, "SETTINGS", "", true),
         ];
@@ -388,7 +389,7 @@ impl AppState {
             if resp.clicked() && enabled {
                 match i {
                     0 => self.open_dialog(),
-                    1 => self.import_mesh_dialog(),
+                    1 => self.open_new_project(),
                     _ => self.settings_open = true,
                 }
                 close = true;

@@ -24,7 +24,7 @@ pub enum MeshMap {
 }
 
 /// Baked mesh maps of the texture set being composed.
-pub trait MeshMaps {
+pub trait MeshMaps: Sync {
     fn mesh_map(&self, map: MeshMap) -> Option<Arc<Image>>;
 
     /// Bitmap `index` embedded in the compiled graph of `resource` (the source texture of grunges and of

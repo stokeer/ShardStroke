@@ -4,7 +4,7 @@
 //! stored as `resources/<sha1>.image`. Images are decoded on first use, reduced with a 2x2 box filter
 //! until they fit `max_dim`, and cached.
 
-use std::cell::RefCell;
+
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -14,8 +14,8 @@ use shard_formats::image::{self, PixelFormat};
 use shard_formats::Container;
 
 pub struct ProjectBitmaps {
-    container: RefCell<Container>,
-    cache: RefCell<HashMap<String, Option<Arc<Image>>>>,
+    container: std::sync::RwLock<Option<Container>>,
+    cache: std::sync::RwLock<HashMap<String, Option<Arc<Image>>>>,
     max_dim: u32,
     key: String,
 }
@@ -29,11 +29,28 @@ static SHARED: std::sync::OnceLock<std::sync::Mutex<HashMap<SharedKey, Option<Ar
 impl ProjectBitmaps {
     pub fn open(path: &Path, max_dim: u32) -> Option<Self> {
         Some(Self {
-            container: RefCell::new(Container::open(path).ok()?),
-            cache: RefCell::new(HashMap::new()),
+            container: std::sync::RwLock::new(Some(Container::open(path).ok()?)),
+            cache: std::sync::RwLock::new(HashMap::new()),
             max_dim,
             key: path.to_string_lossy().into_owned(),
         })
+    }
+
+    /// A provider with no project behind it (an imported mesh): it serves `file:` and baked bitmaps only.
+    pub fn detached(max_dim: u32) -> Self {
+        Self { container: std::sync::RwLock::new(None), cache: std::sync::RwLock::new(HashMap::new()), max_dim, key: String::new() }
+    }
+
+    /// The project's provider, or a detached one when there is no project.
+    pub fn open_or_detached(path: Option<&Path>, max_dim: u32) -> Option<Self> {
+        match path {
+            Some(p) => Self::open(p, max_dim),
+            None => Some(Self::detached(max_dim)),
+        }
+    }
+
+    fn read(&self, member: &str) -> Option<Vec<u8>> {
+        self.container.write().unwrap().as_mut()?.read(member).ok()
     }
 
     /// Does the project blend in ACEScg? `colorManagementWorkflow` 1 is OCIO; with the ACES config its working
@@ -51,7 +68,7 @@ impl ProjectBitmaps {
             return v;
         }
         let read = || -> Option<bool> {
-            let root = self.container.borrow_mut().decode("paint/document.bin").ok()?;
+            let root = self.container.write().unwrap().as_mut()?.decode("paint/document.bin").ok()?;
             let o = root.as_object()?;
             if o.get("colorManagementWorkflow")?.as_i64()? != 1 {
                 return Some(false);
@@ -85,10 +102,10 @@ impl ProjectBitmaps {
             let Ok(m) = shared.lock() else { return };
             resources
                 .iter()
-                .filter(|r| !m.contains_key(&(self.key.clone(), self.max_dim, (*r).clone())) && !self.cache.borrow().contains_key(*r))
+                .filter(|r| !m.contains_key(&(self.key.clone(), self.max_dim, (*r).clone())) && !self.cache.read().unwrap().contains_key(*r))
                 .collect()
         };
-        if todo.len() < 2 {
+        if todo.len() < 2 || self.key.is_empty() {
             return;
         }
         let path = std::path::PathBuf::from(&self.key);
@@ -107,7 +124,7 @@ impl ProjectBitmaps {
 
     /// Every `.image` resource URL listed in the project's `resources.toc` (UTF-16BE strings).
     pub fn resource_urls(&self) -> Vec<String> {
-        let Ok(bytes) = self.container.borrow_mut().read("resources.toc") else { return Vec::new() };
+        let Some(bytes) = self.read("resources.toc") else { return Vec::new() };
         let units: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
         let text = String::from_utf16_lossy(&units);
         let mut out: Vec<String> = Vec::new();
@@ -133,7 +150,7 @@ impl ProjectBitmaps {
         }
         let member = Self::member_for(resource)?;
         let member = format!("{}.sbsar", member.trim_end_matches(".image"));
-        let bytes = self.container.borrow_mut().read(&member).ok()?;
+        let bytes = self.read(&member)?;
         shard_formats::sbsar::Interface::from_sbsar(&bytes).ok()
     }
 
@@ -159,7 +176,7 @@ impl ProjectBitmaps {
         }
         let member = Self::member_for(resource)?;
         let member = format!("{}.sbsar", member.trim_end_matches(".image"));
-        self.container.borrow_mut().read(&member).ok()
+        self.read(&member)
     }
 
     /// Bitmap `index` embedded in the compiled graph of a procedural resource (`<resource>#e<index>`).
@@ -169,7 +186,7 @@ impl ProjectBitmaps {
         } else {
             let member = Self::member_for(resource)?;
             let member = format!("{}.sbsar", member.trim_end_matches(".image"));
-            self.container.borrow_mut().read(&member).ok()?
+            self.read(&member)?
         };
         let imgs = shard_formats::sbsar::embedded_images(&bytes);
         let e = imgs.get(index)?;
@@ -189,13 +206,17 @@ impl ProjectBitmaps {
         if let Some(path) = resource.strip_prefix("file:") {
             return load_png_file(path, max_dim);
         }
+        if let Some(path) = resource.strip_prefix(crate::bake::BAKED) {
+            let mut img = read_image_file(Path::new(path))?;
+            while img.w.max(img.h) > max_dim {
+                img = halve(&img);
+            }
+            return Some(img);
+        }
         let member = Self::member_for(resource)?;
         // some resources (Painter-baked mesh maps) are stored under the bare hash, without `.image`
         let bare = member.trim_end_matches(".image").to_string();
-        let bytes = {
-            let mut c = self.container.borrow_mut();
-            c.read(&member).or_else(|_| c.read(&bare)).ok()?
-        };
+        let bytes = self.read(&member).or_else(|| self.read(&bare))?;
         let img = image::decode(&bytes).ok()?;
         drop(bytes);
         let rgba = img.to_rgba_f32().ok()?;
@@ -229,20 +250,20 @@ impl BitmapProvider for ProjectBitmaps {
     }
 
     fn bitmap(&self, resource: &str) -> Option<Arc<Image>> {
-        if let Some(hit) = self.cache.borrow().get(resource) {
+        if let Some(hit) = self.cache.read().unwrap().get(resource) {
             return hit.clone();
         }
         let shared = SHARED.get_or_init(Default::default);
         let k = (self.key.clone(), self.max_dim, resource.to_string());
         if let Some(hit) = shared.lock().ok().and_then(|m| m.get(&k).cloned()) {
-            self.cache.borrow_mut().insert(resource.to_string(), hit.clone());
+            self.cache.write().unwrap().insert(resource.to_string(), hit.clone());
             return hit;
         }
         let loaded = self.load(resource).map(Arc::new);
         if let Ok(mut m) = shared.lock() {
             m.insert(k, loaded.clone());
         }
-        self.cache.borrow_mut().insert(resource.to_string(), loaded.clone());
+        self.cache.write().unwrap().insert(resource.to_string(), loaded.clone());
         loaded
     }
 }
@@ -267,6 +288,21 @@ fn halve(i: &Image) -> Image {
 }
 
 /// A PNG from the shelf as a float image: grayscale stays one component, colour becomes linear RGB.
+/// A baked or imported mesh map: 16-bit PNG at full precision, any other image (TGA, EXR, JPEG, TIFF...) through
+/// `texturecraft-formats`; grey when every texel is.
+pub fn read_image_file(path: &Path) -> Option<Image> {
+    if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("png")) {
+        if let Ok(img) = crate::oracle::read_png(path) {
+            return Some(img);
+        }
+    }
+    let d = texturecraft_formats::decode_image(&std::fs::read(path).ok()?).ok()?;
+    let grey = d.rgba.iter().all(|p| p[0] == p[1] && p[1] == p[2]);
+    let n = if grey { 1 } else { 3 };
+    let data = d.rgba.iter().flat_map(|p| p[..n].to_vec()).collect();
+    Some(Image { w: d.width, h: d.height, n, data })
+}
+
 fn load_png_file(path: &str, max_dim: u32) -> Option<Image> {
     let f = std::fs::File::open(path).ok()?;
     let mut dec = png::Decoder::new(std::io::BufReader::new(f));

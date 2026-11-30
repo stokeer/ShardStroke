@@ -47,11 +47,72 @@ pub const VALUE: Color32 = g(240);
 pub const ERROR: Color32 = Color32::from_rgb(244, 91, 86);
 pub const WARNING: Color32 = Color32::from_rgb(255, 189, 46);
 
+// ---- style and font (picked on first launch and in Settings > Appearance)
+
+/// Pixel: square shapes, ASCII effects at the advanced animation level. Standard: slightly rounded shapes, plain
+/// fades and slides only.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Style {
+    Pixel,
+    Standard,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Font {
+    Pixel,
+    Mono,
+    Sans,
+}
+
+static STYLE: AtomicU8 = AtomicU8::new(0);
+static FONT: AtomicU8 = AtomicU8::new(0);
+
+pub fn set_style(s: Style) {
+    STYLE.store(s as u8, Ordering::Relaxed);
+}
+
+pub fn style() -> Style {
+    if STYLE.load(Ordering::Relaxed) == 1 { Style::Standard } else { Style::Pixel }
+}
+
+pub fn set_font(f: Font) {
+    FONT.store(f as u8, Ordering::Relaxed);
+}
+
+pub fn font() -> Font {
+    match FONT.load(Ordering::Relaxed) {
+        1 => Font::Mono,
+        2 => Font::Sans,
+        _ => Font::Pixel,
+    }
+}
+
+impl Style {
+    pub fn from_u8(v: u8) -> Self {
+        if v == 1 { Style::Standard } else { Style::Pixel }
+    }
+}
+
+impl Font {
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Font::Mono,
+            2 => Font::Sans,
+            _ => Font::Pixel,
+        }
+    }
+}
+
 // ---- shape
-/// Radius of dock windows and floating panels: square.
-pub const RADIUS_CARD: u8 = 0;
-/// Radius of buttons, fields, rows: square.
-pub const RADIUS: u8 = 0;
+/// Radius of dock windows and floating panels.
+pub fn radius_card() -> u8 {
+    if style() == Style::Standard { 6 } else { 0 }
+}
+
+/// Radius of buttons, fields, rows.
+pub fn radius() -> u8 {
+    if style() == Style::Standard { 4 } else { 0 }
+}
 /// Gap between the cards.
 pub const GAP: f32 = 4.0;
 /// Border of windows (panels, popups, menus, dialogs); controls keep 1 px.
@@ -88,9 +149,10 @@ pub fn anim(t: f32) -> f32 {
     if animation() == 0 { 0.0 } else { t }
 }
 
-/// The heavier effects (rolling text, ASCII rain / dissolve, moving stripes) run only at the advanced level.
+/// The ASCII effects (rain / dissolve, wipes, animated ASCII art) and the moving stripes run only at the advanced level of the
+/// Pixel style.
 pub fn heavy() -> bool {
-    animation() == 2
+    animation() == 2 && style() == Style::Pixel
 }
 
 /// Soft glow around `r` (a blurred shadow with no offset), the kit's mark of active / primary items.
@@ -98,7 +160,7 @@ pub fn glow(p: &egui::Painter, r: egui::Rect, c: Color32, alpha: f32, blur: u8) 
     if alpha > 0.004 {
         let col = Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), (alpha.clamp(0.0, 1.0) * 255.0) as u8);
         // egui centres the blur on the edge: doubling it and spreading by half matches the design file
-        p.add(egui::epaint::Shadow { offset: [0, 0], blur: blur.saturating_mul(2), spread: blur / 2, color: col }.as_shape(r, 0.0));
+        p.add(egui::epaint::Shadow { offset: [0, 0], blur: blur.saturating_mul(2), spread: blur / 2, color: col }.as_shape(r, radius() as f32));
     }
 }
 
@@ -188,22 +250,32 @@ pub fn clear_color() -> wgpu::Color {
     wgpu::Color { r: lin(BG_VIEWPORT.r()), g: lin(BG_VIEWPORT.g()), b: lin(BG_VIEWPORT.b()), a: 1.0 }
 }
 
-/// Silkscreen (bundled, SIL Open Font License, see assets/fonts) for all text; Segoe UI and egui's own faces
-/// only fill in glyphs the pixel font lacks.
+/// The picked face for all text: Silkscreen (bundled, SIL Open Font License, see assets/fonts), JetBrains Mono
+/// (bundled, OFL) or the system's Segoe UI. Sizes across the app are set for the pixel font, so the other faces
+/// are scaled up to read at the same nominal sizes. Segoe UI and egui's own faces fill in missing glyphs.
 fn install_fonts(ctx: &egui::Context) {
     use std::sync::Arc;
     let mut fonts = egui::FontDefinitions::default();
     let font = |b: &'static [u8]| Arc::new(egui::FontData::from_static(b));
+    let scaled = |b: &'static [u8], scale: f32| {
+        Arc::new(egui::FontData::from_static(b).tweak(egui::FontTweak { scale, ..Default::default() }))
+    };
     fonts.font_data.insert("silk".into(), font(include_bytes!("../assets/fonts/Silkscreen-Regular.ttf")));
+    fonts.font_data.insert("jetbrains_ui".into(), scaled(include_bytes!("../assets/fonts/JetBrainsMono.ttf"), 1.2));
     let mut fallback = Vec::new();
     if let Ok(b) = std::fs::read("C:/Windows/Fonts/segoeui.ttf") {
-        fonts.font_data.insert("segoe".into(), Arc::new(egui::FontData::from_owned(b)));
+        let data = egui::FontData::from_owned(b).tweak(egui::FontTweak { scale: 1.3, ..Default::default() });
+        fonts.font_data.insert("segoe".into(), Arc::new(data));
         fallback.push("segoe".to_string());
     }
+    let primary = match font_choice_name() {
+        Some(n) => n.to_string(),
+        None => "silk".to_string(),
+    };
     for fam in [FontFamily::Proportional, FontFamily::Monospace] {
         let builtin = fonts.families.get(&fam).cloned().unwrap_or_default();
-        let mut list = vec!["silk".to_string()];
-        list.extend(fallback.iter().cloned());
+        let mut list = vec![primary.clone()];
+        list.extend(fallback.iter().filter(|n| **n != primary).cloned());
         list.extend(builtin);
         fonts.families.insert(fam, list);
     }
@@ -218,7 +290,16 @@ fn install_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
-/// Fonts, visuals and spacing (once per egui context).
+/// The font data key of the picked face (None: the pixel font; Sans falls back to it without Segoe UI).
+fn font_choice_name() -> Option<&'static str> {
+    match font() {
+        Font::Pixel => None,
+        Font::Mono => Some("jetbrains_ui"),
+        Font::Sans => std::path::Path::new("C:/Windows/Fonts/segoeui.ttf").is_file().then_some("segoe"),
+    }
+}
+
+/// Fonts, visuals and spacing (once per egui context, and again when the style or the font changes).
 pub fn apply(ctx: &egui::Context) {
     install_fonts(ctx);
     apply_visuals(ctx);
@@ -259,14 +340,14 @@ pub fn apply_visuals(ctx: &egui::Context) {
     // text on a selected item (combo lists, selectable rows) reads in white over the highlight
     v.selection.stroke = Stroke::new(1.0, Color32::WHITE);
     v.window_stroke = Stroke::new(WINDOW_STROKE, BORDER);
-    v.window_corner_radius = CornerRadius::same(RADIUS_CARD);
-    v.menu_corner_radius = CornerRadius::same(RADIUS);
+    v.window_corner_radius = CornerRadius::same(radius_card());
+    v.menu_corner_radius = CornerRadius::same(radius());
     v.window_shadow = egui::epaint::Shadow { offset: [0, 6], blur: 18, spread: 0, color: Color32::from_black_alpha(140) };
     // popups, menus and tooltips: a hard pixel drop shadow, like the kit's blocks
     v.popup_shadow = egui::epaint::Shadow { offset: [3, 3], blur: 0, spread: 0, color: Color32::from_black_alpha(200) };
     v.slider_trailing_fill = true;
     v.handle_shape = egui::style::HandleShape::Rect { aspect_ratio: 0.5 };
-    let rad = CornerRadius::same(RADIUS);
+    let rad = CornerRadius::same(radius());
     v.widgets.noninteractive.bg_fill = PANEL;
     v.widgets.noninteractive.weak_bg_fill = PANEL;
     v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, BORDER);

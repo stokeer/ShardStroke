@@ -6,6 +6,13 @@ license.workspace = true
 description = "Headless ShardStroke engine: project loading, mesh, strokes, bitmaps, composition helpers and measurement against Painter exports"
 
 [dependencies]
+texturecraft-bake = { git = "https://github.com/storytold/texturecraft", rev = "14f650202974b509524950048305f1f36fee4282" }
+texturecraft-geom = { git = "https://github.com/storytold/texturecraft", rev = "14f650202974b509524950048305f1f36fee4282" }
+craft-mesh = { git = "https://github.com/storytold/craft-libs", rev = "05b99ee5dcd64f2c954a693ef361301214ddc3c7", features = ["dae", "abc"] }
+texturecraft-render = { git = "https://github.com/storytold/texturecraft", rev = "14f650202974b509524950048305f1f36fee4282" }
+texturecraft-core = { git = "https://github.com/storytold/texturecraft", rev = "14f650202974b509524950048305f1f36fee4282" }
+texturecraft-formats = { git = "https://github.com/storytold/texturecraft", rev = "14f650202974b509524950048305f1f36fee4282" }
+craft-usd = { git = "https://github.com/storytold/craft-libs", rev = "3dff4793f1a5bd1f99a4fe3280d48f515158dff3" }
 shard-gpu = { path = "../shard-gpu" }
 shard-formats = { path = "../shard-formats" }
 shard-model = { path = "../shard-model" }

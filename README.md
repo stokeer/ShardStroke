@@ -28,11 +28,23 @@ workflow.
 ## Highlights
 
 - **Opens existing projects**: layer stacks, masks, fills, generators, filters, anchor points and painted strokes.
-- **Measured fidelity**: every channel is compared against the reference exports of real projects.
+- **Measured fidelity**: every channel is compared against the reference exports of real projects, and against the
+  final textures every saved project already carries.
+- **Fluid multi-channel painting**: paint layers write colour, height, roughness and metallic, and every channel
+  shows live while the stroke is drawn. Pen pressure from tablets (Windows Ink and Wintab), brush angle, follow
+  path and jitter, own procedural alphas and alphas from your own images.
+- **Procedural materials in the same app (Penumbra)**: a node graph editor with live thumbnails, 2D view and 3D
+  preview; procedural layers linked to their graph, materials saved to the shelf, linked copies that inherit edits.
+- **Own GPU filters and generators** for new projects (blur, sharpen, levels, noises, cells...), with an imported
+  project keeping a measured compatibility layer.
+- **Mesh map baking** on the GPU, from the mesh itself or from a high-poly source, and mesh import from FBX, glTF,
+  USD, OBJ, PLY, STL, 3MF, COLLADA and Alembic.
 - **Path-traced viewport** with an AI denoiser that refines while the view is still.
 - **Chimera**, a native procedural engine that runs compiled procedural graphs without an external renderer
   (in progress).
-- **Instant previews**: incremental compositing with per-layer caches, and a GPU compositor in validation.
+- **Instant previews**: incremental compositing with per-layer caches, channels composed in parallel, and a GPU
+  compositor in validation.
+- **Automation**: an optional local MCP server drives the material graphs of the running app.
 - **Familiar controls**: industry-standard shortcuts, so existing muscle memory works.
 
 ## Projects
@@ -68,7 +80,7 @@ The optional AI denoiser needs the Open Image Denoise DLLs in `third_party/oidn/
 
 | Action | Input |
 |---|---|
-| Paint | LMB |
+| Paint (on a paint layer or an open mask) | LMB |
 | Orbit / zoom / pan | Alt+LMB / Alt+RMB or wheel / Alt+MMB |
 | Brush size | `[` `]` |
 | Paint / eraser | `1` / `2` |
@@ -76,6 +88,7 @@ The optional AI denoiser needs the Open Image Denoise DLLs in `third_party/oidn/
 | Mesh map view / material view | `B` / `M` |
 | Frame mesh | `F` |
 | Export textures | `Ctrl+Shift+E` |
+| Bake mesh maps / painting mode / rendering mode | `F8` / `F9` / `F10` |
 
 Headless render for visual checks: `shard-app --shot out.png --size 960x540 --project FILE`.
 
@@ -96,10 +109,11 @@ their exports are not part of the repository.
 |---|---|
 | `shard-formats` | File readers: project containers, material interfaces, compiled procedural graphs, mesh scenes |
 | `shard-model` | Layer-stack model and project importer |
-| `shard-compose` | CPU reference compositor and the Chimera graph interpreter (ground truth for the GPU path) |
+| `shard-compose` | CPU reference compositor, own filters and generators, the Penumbra graph evaluator and the Chimera graph interpreter (ground truth for the GPU path) |
 | `shard-gpu` | GPU compute compositing, checked against the CPU compositor |
-| `shard-engine` | Headless engine: project loading, mesh, strokes, bitmaps, composition, `shard-measure` |
-| `shard-app` | Application: wgpu viewport, texture-space painting, UI |
+| `shard-engine` | Headless engine: project loading, mesh import, strokes, bitmaps, composition, mesh map baking, `shard-measure`, `shard-bake` |
+| `shard-app` | Application: wgpu viewport, texture-space painting, material graph editor, UI |
+| `shard-mcp` | MCP server (stdio) that drives the running application's material graphs |
 
 ### Principles
 

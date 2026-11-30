@@ -1,6 +1,6 @@
 //! `.sbsar` (7z archive of a compiled Substance graph): extracts the interface (`.xml`) that
 //! describes the parameters a user can edit (labels, groups, ranges, enums, image inputs).
-use std::io::{Cursor, Read};
+use std::io::Cursor;
 
 /// Files of the `assemblies/content/*` folder: `(name, bytes)`.
 pub fn extract_content(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
@@ -50,27 +50,30 @@ pub fn embedded_images(sbsar: &[u8]) -> Vec<EmbeddedImage> {
             i += 1;
             continue;
         }
-        let mut dec = jpeg_decoder::Decoder::new(Cursor::new(&asm[i..]));
-        match dec.decode() {
-            Ok(px) => {
-                if let Some(info) = dec.info() {
-                    let comps = match info.pixel_format {
-                        jpeg_decoder::PixelFormat::L8 => 1,
-                        jpeg_decoder::PixelFormat::RGB24 => 3,
-                        _ => 0,
-                    };
-                    if comps != 0 {
-                        out.push(EmbeddedImage { w: info.width as u32, h: info.height as u32, comps, data: px });
-                    }
-                }
+        match decode_jpeg(&asm[i..]) {
+            Some(img) => {
+                out.push(img);
                 // continue after this image's end-of-image marker
                 let end = asm[i + 2..].windows(2).position(|w| w == [0xFF, 0xD9]).map(|p| i + 2 + p + 2);
                 i = end.unwrap_or(i + 4);
             }
-            Err(_) => i += 4,
+            None => i += 4,
         }
     }
     out
+}
+
+/// A grayscale or RGB JPEG.
+pub fn decode_jpeg(bytes: &[u8]) -> Option<EmbeddedImage> {
+    let mut dec = jpeg_decoder::Decoder::new(Cursor::new(bytes));
+    let px = dec.decode().ok()?;
+    let info = dec.info()?;
+    let comps = match info.pixel_format {
+        jpeg_decoder::PixelFormat::L8 => 1,
+        jpeg_decoder::PixelFormat::RGB24 => 3,
+        _ => return None,
+    };
+    Some(EmbeddedImage { w: info.width as u32, h: info.height as u32, comps, data: px })
 }
 
 /// The embedded preview (`icon*.png`) of a compiled graph, if it carries one.

@@ -6,7 +6,7 @@
 //! from the brush `hardness`, `flow` per stamp, stroke `opacity` as cap). Conventions in
 //! docs/FORMATS.md 7.5k.
 
-use std::cell::RefCell;
+
 
 use glam::{Mat4, Vec3, Vec4};
 use shard_model::{PaintAction, Stroke};
@@ -36,6 +36,26 @@ struct Cloud {
     tri_texel: Vec<f32>,
     /// Texel (index into `texels`) of every image index, `u32::MAX` where the set has no surface.
     by_idx: Vec<u32>,
+}
+
+/// The texel cloud of a set at a size, kept between compositions (each makes its own [`SetStrokes`]; the cloud took
+/// 100-400 ms per stroke edit at 512-1024): the last three, by mesh, set and size.
+fn shared_cloud(mesh: &Mesh, set: usize, w: u32, h: u32) -> std::sync::Arc<Cloud> {
+    use std::sync::{Arc, Mutex, OnceLock};
+    type Memo = Mutex<Vec<((u64, usize, u32, u32), Arc<Cloud>)>>;
+    static MEMO: OnceLock<Memo> = OnceLock::new();
+    let key = (mesh.fingerprint(), set, w, h);
+    let memo = MEMO.get_or_init(Default::default);
+    if let Some(hit) = memo.lock().unwrap().iter().find(|(k, _)| *k == key) {
+        return hit.1.clone();
+    }
+    let c = Arc::new(Cloud::build(mesh, set, w, h));
+    let mut m = memo.lock().unwrap();
+    m.push((key, c.clone()));
+    if m.len() > 3 {
+        m.remove(0);
+    }
+    c
 }
 
 impl Cloud {
@@ -187,12 +207,11 @@ pub struct SetStrokes<'a> {
     /// Shift of the key positions of strokes (SHARD_STROKE_XOFF / SHARD_STROKE_YOFF), in viewport fractions.
     xoff: f32,
     yoff: f32,
-    cloud: RefCell<Option<Cloud>>,
     /// What hides the surface behind it for the keys of a stroke.
     occluders: Occluders,
     /// Triangle groups for decal selection: (mesh element id, UV chunk id) per triangle, and the triangles of
     /// every group.
-    groups: RefCell<Option<std::sync::Arc<Groups>>>,
+    groups: std::sync::RwLock<Option<std::sync::Arc<Groups>>>,
 }
 
 impl<'a> SetStrokes<'a> {
@@ -212,7 +231,6 @@ impl<'a> SetStrokes<'a> {
             aspect: aspect.clamp(0.5, 3.0),
             xoff: envf("SHARD_STROKE_XOFF", 0.0),
             yoff: envf("SHARD_STROKE_YOFF", 0.0),
-            cloud: RefCell::new(None),
             // Only the painted set's own triangles hide what is behind them (measured on a test vehicle: the interior was
             // painted with the hull sets out of the way -- the interior export gets 3.3 -> 2.6 of base colour MAE and
             // 5.9 -> 4.8 of roughness, the exterior sets stay equal or improve). SHARD_PAINT_OCCLUDERS=all|<set list>.
@@ -221,7 +239,7 @@ impl<'a> SetStrokes<'a> {
                 None | Some("own") => Occluders::Own(Vec::new()),
                 Some(list) => Occluders::Own(list.split(',').filter_map(|t| t.trim().parse().ok()).collect()),
             },
-            groups: RefCell::new(None),
+            groups: std::sync::RwLock::new(None),
         }
     }
 
@@ -423,10 +441,10 @@ fn shared_groups(m: &crate::mesh::Mesh) -> std::sync::Arc<Groups> {
 
 impl SetStrokes<'_> {
     fn ensure_groups(&self) {
-        if self.groups.borrow().is_some() {
+        if self.groups.read().unwrap().is_some() {
             return;
         }
-        *self.groups.borrow_mut() = Some(shared_groups(self.mesh));
+        *self.groups.write().unwrap() = Some(shared_groups(self.mesh));
     }
 
     /// Ray of a decal hit: viewport position (0..1, y down) through the inverse view-projection.
@@ -481,7 +499,7 @@ impl SetStrokes<'_> {
             .unwrap_or_default();
         let mut covered: std::collections::BTreeMap<u32, u32> = Default::default();
         let watched_chunk = |t: usize| -> Option<u32> {
-            let g = self.groups.borrow();
+            let g = self.groups.read().unwrap();
             let c = g.as_ref()?.chunk[t];
             watch.contains(&c).then_some(c)
         };
@@ -617,7 +635,7 @@ impl SetStrokes<'_> {
             eprintln!("[rect {:.3},{:.3}->{:.3},{:.3}] skipped triangles of watched chunks: {:?}", c0[0], c0[1], c1[0], c1[1], skips);
         }
         if !watch.is_empty() {
-            let chunk = self.groups.borrow().as_ref().map(|g| g.chunk.clone()).unwrap_or_default();
+            let chunk = self.groups.read().unwrap().as_ref().map(|g| g.chunk.clone()).unwrap_or_default();
             let mut per: std::collections::BTreeMap<u32, (u32, u32)> = Default::default();
             for (&t, &n) in &covered {
                 let c = chunk[t as usize];
@@ -752,7 +770,7 @@ impl shard_compose::StrokeRaster for SetStrokes<'_> {
         if std::env::var_os("SHARD_TRACE_TIMING").is_some() {
             eprintln!("[time]         decal: groups ready after {:?} ({} hits)", t_decal.elapsed(), hits.len());
         }
-        let groups = self.groups.borrow().clone().unwrap();
+        let groups = self.groups.read().unwrap().clone().unwrap();
         let (element, chunk) = (&groups.element, &groups.chunk);
         let mesh = self.mesh;
         let n_tris = element.len();
@@ -1034,11 +1052,8 @@ impl shard_compose::StrokeRaster for SetStrokes<'_> {
         stencil_image: Option<&shard_compose::Image>,
         brush_shape: Option<&shard_compose::Image>,
     ) {
-        if self.cloud.borrow().as_ref().map(|c| (c.w, c.h)) != Some((w, h)) {
-            *self.cloud.borrow_mut() = Some(Cloud::build(self.mesh, self.set, w, h));
-        }
-        let cloud_ref = self.cloud.borrow();
-        let cloud = cloud_ref.as_ref().unwrap();
+        let cloud_ref = shared_cloud(self.mesh, self.set, w, h);
+        let cloud = cloud_ref.as_ref();
         let b = &action.brush;
         let diameter = Self::diameter(action);
         let hardness = b.hardness().unwrap_or(0.5).clamp(0.0, 0.99);
@@ -1440,7 +1455,7 @@ impl shard_compose::StrokeRaster for SetStrokes<'_> {
                 // SHARD_TRACE_RAY=1: every surface the ray of the first key crosses (element, distance, uv, facing)
                 if let (Some(k), true) = (stroke.keys.first(), std::env::var_os("SHARD_TRACE_RAY").is_some()) {
                     self.ensure_groups();
-                    let g = self.groups.borrow();
+                    let g = self.groups.read().unwrap();
                     let el = &g.as_ref().unwrap().element;
                     let inv = vp.inverse();
                     let (x, y) = (2.0 * (k.pos[0] + self.xoff) - self.aspect, 2.0 * (k.pos[1] + self.yoff) - 1.0);

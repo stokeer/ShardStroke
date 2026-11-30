@@ -1,0 +1,9 @@
+[package]
+name = "shard-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "MCP server (stdio) that drives a running ShardStroke through its automation connection"
+
+[dependencies]
+serde_json = { workspace = true }

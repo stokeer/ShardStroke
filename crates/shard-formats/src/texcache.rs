@@ -59,6 +59,23 @@ impl CacheFormat {
     pub fn is_srgb(self) -> bool {
         self == Self::Srgb8Alpha8
     }
+
+    /// The component that holds the coverage (how much the stack wrote the texel), when the format has one.
+    pub fn coverage(self) -> Option<usize> {
+        match self {
+            Self::Srgb8Alpha8 | Self::Rgba16f => Some(3),
+            Self::Rg8 | Self::Rg16f => Some(1),
+            Self::Rgba8 | Self::R8 | Self::R16f => None,
+        }
+    }
+}
+
+fn srgb_to_linear(c: f32) -> f32 {
+    if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+}
+
+fn linear_to_srgb(c: f32) -> f32 {
+    if c <= 0.0031308 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 }
 }
 
 /// One decoded channel: raw pixels, rows top-down.
@@ -84,8 +101,33 @@ impl CacheImage {
         }
     }
 
+    /// Component `c` of pixel `i` as the export shows it: the cached value over `background` (linear, one value per
+    /// component) by the texel's coverage. Texels no layer wrote are cached transparent (zero), not black. Colour is
+    /// mixed in linear and returned sRGB-encoded like [`CacheImage::get`].
+    pub fn get_over(&self, i: usize, c: usize, background: &[f32]) -> f32 {
+        let v = self.get(i, c);
+        let Some(a) = self.format.coverage().filter(|k| *k != c).map(|k| self.get(i, k).clamp(0.0, 1.0)) else { return v };
+        let bg = background.get(c).or(background.last()).copied().unwrap_or(0.0);
+        // colour is stored premultiplied by its coverage (a soft red stroke read as straight alpha showed a ring darker
+        // than the grey below it: painted texels 5.4 -> 1.1 of error); grey channels are straight (1.63 vs 1.68)
+        if self.format.is_srgb() {
+            linear_to_srgb(srgb_to_linear(v.clamp(0.0, 1.0)) + bg * (1.0 - a))
+        } else {
+            v * a + bg * (1.0 - a)
+        }
+    }
+
+    /// [`CacheImage::to_f32`] of the values over `background` ([`CacheImage::get_over`]).
+    pub fn to_f32_over(&self, k: usize, size: u32, background: &[f32]) -> Vec<f32> {
+        self.resample(k, size, |i, c| self.get_over(i, c, background))
+    }
+
     /// The first `k` components as floats, box-averaged down to `size` x `size` (`size` divides the width).
     pub fn to_f32(&self, k: usize, size: u32) -> Vec<f32> {
+        self.resample(k, size, |i, c| self.get(i, c))
+    }
+
+    fn resample(&self, k: usize, size: u32, get: impl Fn(usize, usize) -> f32) -> Vec<f32> {
         let k = k.min(self.format.comps());
         let size = size.clamp(1, self.width);
         let step = (self.width / size).max(1) as usize;
@@ -99,7 +141,7 @@ impl CacheImage {
                     let mut acc = 0.0;
                     for dy in 0..step {
                         for dx in 0..step {
-                            acc += self.get((oy * step + dy) * w + ox * step + dx, c);
+                            acc += get((oy * step + dy) * w + ox * step + dx, c);
                         }
                     }
                     out[(oy * ow + ox) * k + c] = acc * inv;

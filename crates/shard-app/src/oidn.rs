@@ -224,6 +224,7 @@ impl Worker {
                     if done.send(r).is_err() {
                         break;
                     }
+                    crate::wake();
                 }
             })
             .ok()?;

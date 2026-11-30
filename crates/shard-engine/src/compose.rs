@@ -107,8 +107,8 @@ pub struct SetMaps<'a> {
     /// the UV islands) outwards before graphs read them; measured worse, so Painter's raw maps are kept.
     pub mesh: Option<&'a crate::mesh::Mesh>,
     pub set_index: usize,
-    padded: std::cell::RefCell<std::collections::HashMap<MeshMap, std::sync::Arc<shard_compose::Image>>>,
-    surfaces: std::cell::RefCell<std::collections::HashMap<(u32, u32), std::sync::Arc<shard_compose::Surface>>>,
+    padded: std::sync::RwLock<std::collections::HashMap<MeshMap, std::sync::Arc<shard_compose::Image>>>,
+    surfaces: std::sync::RwLock<std::collections::HashMap<(u32, u32), std::sync::Arc<shard_compose::Surface>>>,
 }
 
 impl<'a> SetMaps<'a> {
@@ -229,7 +229,7 @@ pub fn prewarm(layers: &[Layer], maps: &SetMaps, res: u32) {
 impl shard_compose::MeshMaps for SetMaps<'_> {
     fn mesh_map(&self, map: MeshMap) -> Option<std::sync::Arc<shard_compose::Image>> {
         use shard_compose::BitmapProvider;
-        if let Some(p) = self.padded.borrow().get(&map) {
+        if let Some(p) = self.padded.read().unwrap().get(&map) {
             return Some(p.clone());
         }
         if map == MeshMap::UvMask {
@@ -239,7 +239,7 @@ impl shard_compose::MeshMaps for SetMaps<'_> {
             let cov = crate::raster::coverage(mesh, self.set_index, res, res);
             let data: Vec<f32> = cov.iter().map(|c| if *c { 1.0 } else { 0.0 }).collect();
             let img = std::sync::Arc::new(shard_compose::Image { w: res, h: res, n: 1, data });
-            self.padded.borrow_mut().insert(map, img.clone());
+            self.padded.write().unwrap().insert(map, img.clone());
             return Some(img);
         }
         let raw = self.bitmaps.bitmap(find_bake_url(self.urls, self.set, map)?)?;
@@ -250,7 +250,7 @@ impl shard_compose::MeshMaps for SetMaps<'_> {
         let mut data = raw.data.clone();
         crate::raster::pad_f32(&mut data, raw.n, &cov, raw.w, raw.h, (raw.w / 32).clamp(8, 64));
         let img = std::sync::Arc::new(shard_compose::Image { w: raw.w, h: raw.h, n: raw.n, data });
-        self.padded.borrow_mut().insert(map, img.clone());
+        self.padded.write().unwrap().insert(map, img.clone());
         Some(img)
     }
 
@@ -266,7 +266,7 @@ impl shard_compose::MeshMaps for SetMaps<'_> {
 
     fn surface(&self, w: u32, h: u32) -> Option<std::sync::Arc<shard_compose::Surface>> {
         let mesh = self.mesh?;
-        if let Some(s) = self.surfaces.borrow().get(&(w, h)) {
+        if let Some(s) = self.surfaces.read().unwrap().get(&(w, h)) {
             return Some(s.clone());
         }
         let t0 = std::time::Instant::now();
@@ -274,7 +274,7 @@ impl shard_compose::MeshMaps for SetMaps<'_> {
         if std::env::var_os("SHARD_TRACE_TIMING").is_some() {
             eprintln!("[time] surface raster {w}x{h}: {:?}", t0.elapsed());
         }
-        self.surfaces.borrow_mut().insert((w, h), s.clone());
+        self.surfaces.write().unwrap().insert((w, h), s.clone());
         Some(s)
     }
 
@@ -291,8 +291,34 @@ impl shard_compose::MeshMaps for SetMaps<'_> {
         h: u32,
         content: Option<&shard_compose::Image>,
     ) -> Option<std::sync::Arc<shard_compose::Image>> {
-        let oracle = crate::oracle::get()?;
         let req = self.build_request(p, output, w, h, content)?;
+        // a render the external renderer already made is free; otherwise the graphs Chimera runs exactly never reach it
+        if let Some(hit) = crate::oracle::get().and_then(|o| o.cached(&req)).filter(|_| std::env::var_os("SHARD_CHIMERA_CHECK").is_none()) {
+            return Some(hit);
+        }
+        if let Some(img) = crate::chimera::render_request(&req) {
+            // SHARD_CHIMERA_CHECK=1: render it externally too and print the difference (which requests differ)
+            if std::env::var_os("SHARD_CHIMERA_CHECK").is_some() {
+                if let Some(ext) = crate::oracle::get().and_then(|o| o.render_shared(&req)) {
+                    let n = img.n.min(ext.n);
+                    let (mut sum, mut max, mut cnt) = (0.0f64, 0.0f32, 0usize);
+                    for (a, b) in img.data.chunks_exact(img.n).zip(ext.data.chunks_exact(ext.n)) {
+                        for c in 0..n {
+                            let d = (a[c] - b[c]).abs() * 255.0;
+                            sum += d as f64;
+                            max = max.max(d);
+                            cnt += 1;
+                        }
+                    }
+                    let mut vals: Vec<String> = req.values.iter().filter(|(k, _)| k != "$outputsize").map(|(k, v)| format!("{k}={v}")).collect();
+                    vals.sort();
+                    let ins: Vec<String> = req.inputs.iter().map(|(k, i)| format!("{k}:{}x{}x{}", i.w, i.h, i.n)).collect();
+                    eprintln!("[chimera check] {} {}: MAE {:.2} max {:.1} | {} | {}", req.label, 1u32 << req.size_log2, sum / cnt.max(1) as f64, max, vals.join(" "), ins.join(" "));
+                }
+            }
+            return Some(img);
+        }
+        let oracle = crate::oracle::get()?;
         let img = oracle.render_shared(&req);
         // SHARD_DUMP_RENDER=DIR: every rendered output as DIR/<graph>_<output>_<w>.pgm (first component, 0..1)
         if let (Some(dir), Some(i)) = (std::env::var_os("SHARD_DUMP_RENDER"), img.as_ref()) {
@@ -402,7 +428,7 @@ impl SetMaps<'_> {
                 Tweak::Float2(v) => format!("{},{}", v[0], v[1]),
                 Tweak::Float3(v) => format!("{},{},{}", v[0], v[1], v[2]),
                 Tweak::Float4(v) => format!("{},{},{},{}", v[0], v[1], v[2], v[3]),
-                Tweak::Other => continue,
+                Tweak::Other | Tweak::List(_) => continue,
             };
             values.push((k.clone(), v));
         }
@@ -557,8 +583,8 @@ pub fn compose_job_masks(
     res: u32,
     aspect: f32,
 ) -> (shard_compose::Composite, Vec<(Vec<usize>, u32, Vec<u8>)>) {
-    let none = shard_compose::NoBitmaps;
-    let provider: &dyn shard_compose::BitmapProvider = bitmaps.map(|b| b as _).unwrap_or(&none);
+    let detached = crate::bitmaps::ProjectBitmaps::detached(1024);
+    let provider: &dyn shard_compose::BitmapProvider = bitmaps.map(|b| b as _).unwrap_or(&detached);
     let no_maps = shard_compose::NoMaps;
     let set_maps = bitmaps.map(|b| SetMaps::new(b, urls, set_name, exact_for(res), Some(mesh), set));
     let maps: &dyn shard_compose::MeshMaps = set_maps.as_ref().map(|m| m as _).unwrap_or(&no_maps);
@@ -692,8 +718,8 @@ pub fn mask_job(
     res: u32,
     aspect: f32,
 ) -> Option<shard_compose::MaskPreview> {
-    let none = shard_compose::NoBitmaps;
-    let provider: &dyn shard_compose::BitmapProvider = bitmaps.map(|b| b as _).unwrap_or(&none);
+    let detached = crate::bitmaps::ProjectBitmaps::detached(1024);
+    let provider: &dyn shard_compose::BitmapProvider = bitmaps.map(|b| b as _).unwrap_or(&detached);
     let no_maps = shard_compose::NoMaps;
     let set_maps = bitmaps.map(|b| SetMaps::new(b, urls, set_name, exact_for(res), Some(mesh), set));
     let maps: &dyn shard_compose::MeshMaps = set_maps.as_ref().map(|m| m as _).unwrap_or(&no_maps);
@@ -756,8 +782,8 @@ pub fn thumbs_job(
     aspect: f32,
     exact: bool,
 ) -> Vec<LayerThumb> {
-    let none = shard_compose::NoBitmaps;
-    let provider: &dyn shard_compose::BitmapProvider = bitmaps.map(|b| b as _).unwrap_or(&none);
+    let detached = crate::bitmaps::ProjectBitmaps::detached(1024);
+    let provider: &dyn shard_compose::BitmapProvider = bitmaps.map(|b| b as _).unwrap_or(&detached);
     let no_maps = shard_compose::NoMaps;
     let set_maps = bitmaps.map(|b| SetMaps::new(b, urls, set_name, exact, Some(mesh), set));
     let maps: &dyn shard_compose::MeshMaps = set_maps.as_ref().map(|m| m as _).unwrap_or(&no_maps);
@@ -848,8 +874,8 @@ pub fn compose_job(
     res: u32,
     aspect: f32,
 ) -> shard_compose::Composite {
-    let none = shard_compose::NoBitmaps;
-    let provider: &dyn shard_compose::BitmapProvider = bitmaps.map(|b| b as _).unwrap_or(&none);
+    let detached = crate::bitmaps::ProjectBitmaps::detached(1024);
+    let provider: &dyn shard_compose::BitmapProvider = bitmaps.map(|b| b as _).unwrap_or(&detached);
     let no_maps = shard_compose::NoMaps;
     let set_maps = bitmaps.map(|b| SetMaps::new(b, urls, set_name, exact_for(res), Some(mesh), set));
     let maps: &dyn shard_compose::MeshMaps = set_maps.as_ref().map(|m| m as _).unwrap_or(&no_maps);
@@ -872,8 +898,12 @@ pub fn compose_job(
 
 
 
-/// The GPU compositor when `SHARD_GPU_COMPOSE=1` and an adapter is available (B-014, being validated).
+/// The GPU compositor when `SHARD_GPU_COMPOSE=1` and an adapter is available (B-014, being validated). Every
+/// composition asks for it, so it also hands the native filters their GPU (made on the first spatial filter).
 pub fn gpu_compositor() -> Option<&'static dyn shard_compose::GpuCompositor> {
+    shard_compose::native::register_accel(|| {
+        shard_gpu::filters::FilterGpu::new().map(|g| Box::new(g) as Box<dyn shard_compose::native::Accel>)
+    });
     static G: std::sync::OnceLock<Option<shard_gpu::Compositor>> = std::sync::OnceLock::new();
     G.get_or_init(|| std::env::var_os("SHARD_GPU_COMPOSE").is_some().then(shard_gpu::Compositor::new).flatten())
         .as_ref()

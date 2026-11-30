@@ -21,8 +21,9 @@ pub fn paint_icon_button(ui: &Ui, rect: Rect, resp: &Response, icon: Icon, selec
     let hov = ctx.animate_bool_with_time(resp.id.with("hov"), resp.hovered() && enabled && !selected, theme::anim(0.16));
     // active: accent block with the kit's glow; hover: inverted light block
     theme::glow(p, rect, theme::accent(), 0.5 * on, 6);
-    p.rect_filled(rect, 0.0, mix(Color32::TRANSPARENT, theme::accent(), on));
-    p.rect_filled(rect, 0.0, mix(Color32::TRANSPARENT, theme::TEXT, hov));
+    let rad = theme::radius() as f32;
+    p.rect_filled(rect, rad, mix(Color32::TRANSPARENT, theme::accent(), on));
+    p.rect_filled(rect, rad, mix(Color32::TRANSPARENT, theme::TEXT, hov));
     if resp.hovered() && enabled {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
@@ -45,10 +46,10 @@ pub fn sphere_button(ui: &mut Ui, kind: SphereKind, size: f32, selected: bool, e
     let p = ui.painter();
     let hovered = resp.hovered() && enabled;
     if selected {
-        p.rect_filled(rect, theme::RADIUS as f32, theme::accent_soft());
-        p.rect_stroke(rect.shrink(0.5), theme::RADIUS as f32, Stroke::new(1.0, theme::accent()), egui::StrokeKind::Inside);
+        p.rect_filled(rect, theme::radius() as f32, theme::accent_soft());
+        p.rect_stroke(rect.shrink(0.5), theme::radius() as f32, Stroke::new(1.0, theme::accent()), egui::StrokeKind::Inside);
     } else if hovered {
-        p.rect_filled(rect, theme::RADIUS as f32, theme::WIDGET_HOVER);
+        p.rect_filled(rect, theme::radius() as f32, theme::WIDGET_HOVER);
     }
     if hovered {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -101,11 +102,14 @@ pub fn segmented(ui: &mut Ui, items: &[(&str, bool, &str)], selected: usize) -> 
 /// [`segmented`] drawn in a given rect.
 pub fn segmented_at(ui: &mut Ui, rect: Rect, items: &[(&str, bool, &str)], selected: usize) -> Option<usize> {
     let p = ui.painter().clone();
-    p.rect_filled(rect, 0.0, theme::WELL);
-    p.rect_stroke(rect, 0.0, Stroke::new(1.0, theme::BORDER_STRONG), egui::StrokeKind::Inside);
+    p.rect_filled(rect, theme::radius() as f32, theme::WELL);
+    p.rect_stroke(rect, theme::radius() as f32, Stroke::new(1.0, theme::BORDER_STRONG), egui::StrokeKind::Inside);
     let n = items.len().max(1) as f32;
     let w = rect.width() / n;
-    let id = ui.id().with(("segmented", items.first().map(|i| i.0).unwrap_or("")));
+    // keyed by every label: two controls in one ui that only share their first label ("Off") pulled one
+    // animation towards both selections and left the block stuck between segments
+    let labels: Vec<&str> = items.iter().map(|i| i.0).collect();
+    let id = ui.id().with(("segmented", &labels));
     let x = ui.ctx().animate_value_with_time(id, selected as f32, theme::anim(0.18));
     p.rect_filled(Rect::from_min_size(pos2(rect.min.x + w * x, rect.min.y), vec2(w, rect.height())).shrink(1.0), 0.0, theme::TEXT);
     let mut picked = None;
@@ -114,7 +118,7 @@ pub fn segmented_at(ui: &mut Ui, rect: Rect, items: &[(&str, bool, &str)], selec
         if k > 0 {
             p.vline(r.min.x, r.y_range(), Stroke::new(1.0, theme::BORDER_STRONG));
         }
-        let resp = ui.interact(r, ui.id().with(("segmented", k, *label)), if *enabled { Sense::click() } else { Sense::hover() });
+        let resp = ui.interact(r, id.with(k), if *enabled { Sense::click() } else { Sense::hover() });
         let sel = k == selected;
         if !sel && resp.hovered() && *enabled {
             p.rect_filled(r.shrink(1.0), 0.0, theme::WIDGET_HOVER);
@@ -238,7 +242,8 @@ pub fn slider(ui: &mut Ui, label: &str, v: &mut f32, range: RangeInclusive<f32>,
             ws.fg_stroke = Stroke::new(1.0, theme::VALUE);
         }
         let span = (hi - lo).max(1e-6);
-        let r = child.add(egui::DragValue::new(v).range(lo..=hi).speed(span / 300.0).max_decimals(decimals).min_decimals(decimals));
+        // a value outside the range is shown as it is: drawing the slider must not change what it shows
+        let r = child.add(egui::DragValue::new(v).range(lo..=hi).clamp_existing_to_range(false).speed(span / 300.0).max_decimals(decimals).min_decimals(decimals));
         changed |= r.changed();
     }
     let id = ui.id().with(("slider", label));
@@ -279,6 +284,12 @@ pub fn slider_track(ui: &mut Ui, id: Id, x0: f32, x1: f32, y: f32, v: &mut f32, 
 /// over the `track` for the rest.
 pub fn blocks(p: &egui::Painter, r: Rect, frac: f32, fill: Color32, track: Color32) {
     let r = Rect::from_min_max(r.min.round(), r.max.round());
+    if theme::style() == theme::Style::Standard {
+        let rad = (r.height() * 0.5).min(theme::radius() as f32);
+        p.rect_filled(r, rad, track);
+        p.rect_filled(Rect::from_min_max(r.min, pos2(r.left() + r.width() * frac.clamp(0.0, 1.0), r.bottom())), rad, fill);
+        return;
+    }
     let fx = (r.left() + r.width() * frac.clamp(0.0, 1.0)).round();
     p.rect_filled(Rect::from_min_max(pos2(fx, r.top()), r.max), 0.0, track);
     p.rect_filled(Rect::from_min_max(r.min, pos2(fx, r.bottom())), 0.0, fill);
@@ -430,8 +441,8 @@ pub fn form_toggle(ui: &mut Ui, label: &str, on: bool) -> bool {
 pub fn switch(ui: &mut Ui, on: bool, enabled: bool) -> Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(72.0, 20.0), if enabled { Sense::click() } else { Sense::hover() });
     let p = ui.painter();
-    p.rect_filled(rect, 0.0, theme::WELL);
-    p.rect_stroke(rect, 0.0, Stroke::new(1.0, theme::BORDER_STRONG), egui::StrokeKind::Inside);
+    p.rect_filled(rect, theme::radius() as f32, theme::WELL);
+    p.rect_stroke(rect, theme::radius() as f32, Stroke::new(1.0, theme::BORDER_STRONG), egui::StrokeKind::Inside);
     let x = ui.ctx().animate_bool_with_time(resp.id.with("sw"), !on, theme::anim(0.16));
     let half = rect.width() / 2.0;
     let block = Rect::from_min_size(pos2(rect.min.x + x * half, rect.min.y), vec2(half, rect.height())).shrink(1.0);
@@ -630,4 +641,21 @@ pub fn combo_icon(ui: &Ui, rect: Rect, visuals: &egui::style::WidgetVisuals, _op
         visuals.fg_stroke.color,
         Stroke::NONE,
     ));
+}
+
+#[cfg(test)]
+mod slider_tests {
+    #[test]
+    fn drawing_a_slider_keeps_a_value_outside_its_range() {
+        let ctx = egui::Context::default();
+        let mut v = 5234.0f32;
+        let mut changed = false;
+        for _ in 0..3 {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| changed |= super::form_slider(ui, "Seed", &mut v, 0.0..=999.0, 0));
+            });
+        }
+        assert_eq!(v, 5234.0);
+        assert!(!changed, "nothing was edited");
+    }
 }

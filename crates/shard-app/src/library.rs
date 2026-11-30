@@ -88,11 +88,11 @@ pub struct Asset {
     pub library: usize,
 }
 
-const EXTENSIONS: [&str; 13] =
-    ["spsm", "spmsk", "sbsar", "sppr", "abr", "abrimg", "png", "tga", "jpg", "jpeg", "exr", "hdr", "svg"];
+const EXTENSIONS: [&str; 14] =
+    ["spsm", "spmsk", "sbsar", "sppr", "abr", "abrimg", "png", "tga", "jpg", "jpeg", "exr", "hdr", "svg", "shardmat"];
 
 /// A user may point at the install root, `resources` or the assets folder itself.
-fn resolve_root(p: &Path) -> PathBuf {
+pub(crate) fn resolve_root(p: &Path) -> PathBuf {
     for sub in [&["resources", "starter_assets"][..], &["starter_assets"][..], &["assets"][..]] {
         let mut c = p.to_path_buf();
         for s in sub {

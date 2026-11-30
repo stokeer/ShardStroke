@@ -61,6 +61,22 @@ pub enum Icon {
     Terminal,
     /// The app's shard (logo).
     Shard,
+    /// Graph bar: fit in view (four corners).
+    Fit,
+    /// Magnifier: find.
+    Search,
+    /// Nodes aligned on a line.
+    Align,
+    /// Magnet: snap to the grid.
+    Magnet,
+    /// A curved link between two pins.
+    Link,
+    /// A picture: node thumbnails.
+    Picture,
+    /// A dot grid: the graph's background.
+    Dots,
+    /// A titled box: frame.
+    Frame,
 }
 
 /// Draw `icon` fitted into `r` (square-ish) with colour `c`.
@@ -360,6 +376,49 @@ pub fn draw(p: &Painter, r: Rect, icon: Icon, c: Color32) {
             p.rect_stroke(Rect::from_min_max(u(0.1, 0.18), u(0.9, 0.82)), 0.0, s, egui::StrokeKind::Inside);
             p.add(Shape::line(vec![u(0.24, 0.38), u(0.38, 0.5), u(0.24, 0.62)], s));
             line(u(0.46, 0.64), u(0.66, 0.64));
+        }
+        Icon::Fit => {
+            for (x, y, dx, dy) in [(0.15, 0.15, 1.0, 1.0), (0.85, 0.15, -1.0, 1.0), (0.15, 0.85, 1.0, -1.0), (0.85, 0.85, -1.0, -1.0)] {
+                line(u(x, y), u(x + 0.22 * dx, y));
+                line(u(x, y), u(x, y + 0.22 * dy));
+            }
+            p.rect_stroke(Rect::from_min_max(u(0.38, 0.38), u(0.62, 0.62)), 0.0, s, egui::StrokeKind::Inside);
+        }
+        Icon::Search => {
+            p.circle_stroke(u(0.42, 0.42), rad * 0.26, s);
+            line(u(0.61, 0.61), u(0.86, 0.86));
+        }
+        Icon::Align => {
+            line(u(0.1, 0.5), u(0.9, 0.5));
+            for x in [0.14, 0.42, 0.70] {
+                p.rect_stroke(Rect::from_min_max(u(x, 0.34), u(x + 0.16, 0.66)), 0.0, s, egui::StrokeKind::Inside);
+            }
+        }
+        Icon::Magnet => {
+            p.add(Shape::line(vec![u(0.22, 0.15), u(0.22, 0.55), u(0.30, 0.75), u(0.5, 0.84), u(0.70, 0.75), u(0.78, 0.55), u(0.78, 0.15)], s));
+            line(u(0.12, 0.30), u(0.32, 0.30));
+            line(u(0.68, 0.30), u(0.88, 0.30));
+        }
+        Icon::Link => {
+            p.rect_filled(Rect::from_center_size(u(0.14, 0.74), egui::vec2(rad * 0.16, rad * 0.16)), 0.0, c);
+            p.rect_filled(Rect::from_center_size(u(0.86, 0.26), egui::vec2(rad * 0.16, rad * 0.16)), 0.0, c);
+            p.add(Shape::line(vec![u(0.2, 0.74), u(0.42, 0.72), u(0.5, 0.5), u(0.58, 0.28), u(0.8, 0.26)], s));
+        }
+        Icon::Picture => {
+            p.rect_stroke(Rect::from_min_max(u(0.12, 0.18), u(0.88, 0.82)), 0.0, s, egui::StrokeKind::Inside);
+            p.add(Shape::line(vec![u(0.18, 0.74), u(0.42, 0.46), u(0.58, 0.62), u(0.68, 0.52), u(0.82, 0.70)], s));
+            p.circle_filled(u(0.68, 0.34), rad * 0.06, c);
+        }
+        Icon::Dots => {
+            for y in [0.22, 0.5, 0.78] {
+                for x in [0.22, 0.5, 0.78] {
+                    p.circle_filled(u(x, y), rad * 0.05, c);
+                }
+            }
+        }
+        Icon::Frame => {
+            p.rect_stroke(Rect::from_min_max(u(0.12, 0.18), u(0.88, 0.82)), 0.0, s, egui::StrokeKind::Inside);
+            p.rect_filled(Rect::from_min_max(u(0.12, 0.18), u(0.88, 0.36)), 0.0, c);
         }
         Icon::Shard => {
             // hexagon with a triangular notch, 140 x 201.68 design units

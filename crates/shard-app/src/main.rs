@@ -8,6 +8,7 @@
 //! `[` `]` brush size, `1`/`2` paint/eraser, Esc quit.
 
 mod config;
+mod control;
 mod dock;
 mod env;
 mod export;
@@ -16,6 +17,7 @@ mod previews;
 mod gui;
 mod icons;
 mod paint;
+mod wintab;
 mod oidn;
 mod pathtrace;
 mod stats;
@@ -226,6 +228,7 @@ fn init_state(args: &Args) -> Result<AppState, String> {
     }
     if let Some(p) = &args.obj {
         st.scene.load_mesh(p)?;
+        st.mesh_imported();
     }
     if let Some(p) = &args.project {
         if !p.exists() {
@@ -306,6 +309,20 @@ fn init_state(args: &Args) -> Result<AppState, String> {
 // ---------------------------------------------------------------- headless
 
 /// Hand the renderer work queued by the UI state (aux maps, channel views).
+/// Draw MATERIAL mode's 3D Preview when it changed, into the texture its window shows.
+fn render_graph_preview(r: &mut Renderer, p: &mut renderer::Preview, gui: &mut Gui, st: &mut AppState) {
+    let Some(job) = st.graph_preview_job() else { return };
+    if let Some((side, base, aux, nrm)) = &job.maps {
+        r.preview_material(p, *side, base, aux, nrm);
+    }
+    if r.render_preview(p, job.shape, job.size, job.view_proj, job.eye, job.look) {
+        if let Some(v) = p.view() {
+            let id = gui.native_texture(&r.device, v, st.graph_preview_tex());
+            st.graph_preview_shown(id);
+        }
+    }
+}
+
 fn apply_cmds(r: &mut Renderer, st: &mut AppState) {
     for c in std::mem::take(&mut st.render_cmds) {
         match c {
@@ -353,13 +370,35 @@ fn run_shot(args: &Args) -> Result<(), String> {
     gui.apply_textures(&r.device, &r.queue, &warm);
     // the layer thumbnails are made on a worker thread: keep drawing frames until they are in
     let t0 = std::time::Instant::now();
+    let mut preview = renderer::Preview::default();
     let mut out = gui.ctx.run(raw(), |c| st.draw(c));
     while !st.thumbs_settled() && t0.elapsed().as_secs() < 90 {
         gui.apply_textures(&r.device, &r.queue, &out);
+        render_graph_preview(&mut r, &mut preview, &mut gui, &mut st);
         std::thread::sleep(std::time::Duration::from_millis(30));
         out = gui.ctx.run(raw(), |c| st.draw(c));
     }
     trace("thumbnails settled");
+    // SHARD_SHOT_BAKE=1: the picture in BAKE mode (F8)
+    if let Ok(mode) = std::env::var("SHARD_SHOT_BAKE") {
+        st.open_bake();
+        if mode == "skew" {
+            st.set_skew_painting(true);
+            out = gui.ctx.run(raw(), |c| st.draw(c));
+            let c = st.scene.cam.center;
+            let mut prev = None;
+            for i in 0..=40 {
+                let t = i as f32 / 40.0;
+                let ndc = Vec2::new(c.x - 0.25 + 0.5 * t, c.y + 0.15 * (t * 6.0).sin());
+                let (asp, vp) = (w as f32 / h as f32, (w as f32, h as f32));
+                prev = if prev.is_none() { st.paint_begin(asp, vp, ndc) } else { st.paint_move(asp, vp, ndc, prev) };
+            }
+        }
+        for _ in 0..3 {
+            gui.apply_textures(&r.device, &r.queue, &out);
+            out = gui.ctx.run(raw(), |c| st.draw(c));
+        }
+    }
     // SHARD_SHOT_CLICKS="x,y;x,y": left clicks (in points) played on the interface before the picture, one frame
     // for the press and one for the release each, then the frames settle again (UI tests of popovers, pickers)
     if let Ok(spec) = std::env::var("SHARD_SHOT_CLICKS") {
@@ -416,6 +455,7 @@ fn run_shot(args: &Args) -> Result<(), String> {
             out = gui.ctx.run(raw(), |c| st.draw(c));
             while !st.thumbs_settled() && t1.elapsed().as_secs() < 30 {
                 gui.apply_textures(&r.device, &r.queue, &out);
+                render_graph_preview(&mut r, &mut preview, &mut gui, &mut st);
                 std::thread::sleep(std::time::Duration::from_millis(30));
                 out = gui.ctx.run(raw(), |c| st.draw(c));
             }
@@ -543,6 +583,7 @@ struct Gfx {
     renderer: Renderer,
     gui: Gui,
     egui_state: egui_winit::State,
+    preview: renderer::Preview,
 }
 
 struct App {
@@ -556,6 +597,14 @@ struct App {
     right: bool,
     middle: bool,
     prev_ndc: Option<Vec2>,
+    /// Pen or touch contact driving the left button.
+    pen: Option<u64>,
+    /// SHARD_TRACE_LATENCY: when the oldest pointer move not yet on screen arrived.
+    moved_at: Option<std::time::Instant>,
+    /// Pressure of a tablet driven through Wintab (its pen moves the cursor like a mouse).
+    tablet: Option<wintab::Wintab>,
+    /// When egui asked for the next frame (after a delay).
+    next_frame: Option<std::time::Instant>,
     /// Cursor where the right button went down over the viewport without a modifier: released there
     /// (no drag), it opens the quick panel.
     right_press: Option<Vec2>,
@@ -583,6 +632,94 @@ impl App {
         Some((Vec2::new(cx / w * 2.0 - 1.0, 1.0 - cy / h * 2.0), w / h, (w, h)))
     }
 
+    fn left_button(&mut self, down: bool, over_ui: bool) {
+        let quick = down && !over_ui && !self.mods.alt_key() && {
+            let vp = self.viewport_ndc().map(|(ndc, aspect, _)| (ndc, aspect));
+            self.st.quick_takes_click(vp)
+        };
+        if down && !over_ui && !quick {
+            self.left = true;
+            if !self.mods.alt_key() {
+                if let Some((ndc, aspect, vp)) = self.viewport_ndc() {
+                    self.painting = true;
+                    self.prev_ndc = self.st.paint_begin(aspect, vp, ndc);
+                }
+            }
+        }
+        if !down {
+            self.left = false;
+            if self.painting {
+                self.st.end_stroke();
+            }
+            self.painting = false;
+            self.prev_ndc = None;
+        }
+    }
+
+    fn cursor_to(&mut self, at: Vec2) {
+        self.last_cursor = self.cursor;
+        self.cursor = at;
+        self.st.pointer_px = Some(egui::pos2(at.x, at.y));
+        if self.moved_at.is_none() {
+            self.moved_at = Some(std::time::Instant::now());
+        }
+        let d = self.cursor - self.last_cursor;
+        let cam = &mut self.st.scene.cam;
+        if self.mods.shift_key() && self.right {
+            // Shift + right drag: rotate the environment (lighting, reflections, background)
+            self.st.env_yaw += d.x * 0.008;
+            self.st.status = format!("Environment rotation {:.0}°", self.st.env_yaw.to_degrees().rem_euclid(360.0));
+        } else if self.mods.alt_key() && self.left {
+            cam.yaw -= d.x * 0.008;
+            cam.pitch = (cam.pitch + d.y * 0.008).clamp(-1.5, 1.5);
+        } else if self.mods.alt_key() && self.right {
+            cam.dist = (cam.dist * (1.0 + d.y * 0.01)).clamp(0.3, 50.0);
+        } else if self.mods.alt_key() && self.middle {
+            let s = cam.dist * 0.0015;
+            let right = Vec3::new(cam.yaw.cos(), 0.0, -cam.yaw.sin());
+            cam.target += (-right * d.x + Vec3::Y * d.y) * s;
+        } else if self.painting && self.left {
+            if let Some((ndc, aspect, vp)) = self.viewport_ndc() {
+                self.prev_ndc = self.st.paint_move(aspect, vp, ndc, self.prev_ndc);
+            } else {
+                self.prev_ndc = None;
+            }
+        }
+    }
+
+    /// A pen (Windows Ink pointer, 1024 pressure levels) or a touch: the left button with its pressure. The pointer
+    /// messages are consumed by the window, so no mouse events come with them.
+    fn pen_event(&mut self, t: &winit::event::Touch) {
+        use winit::event::TouchPhase;
+        if self.pen.is_some_and(|id| id != t.id) {
+            return;
+        }
+        if let Some(f) = t.force {
+            self.st.scene.pressure = f.normalized().clamp(0.0, 1.0) as f32;
+        }
+        let at = Vec2::new(t.location.x as f32, t.location.y as f32);
+        match t.phase {
+            TouchPhase::Started => {
+                self.cursor = at;
+                self.last_cursor = at;
+                self.st.pointer_px = Some(egui::pos2(at.x, at.y));
+                if t.force.is_none() {
+                    self.st.scene.pressure = 1.0;
+                }
+                self.pen = Some(t.id);
+                let over_ui = self.pointer_over_ui();
+                self.left_button(true, over_ui);
+            }
+            TouchPhase::Moved => self.cursor_to(at),
+            TouchPhase::Ended | TouchPhase::Cancelled => {
+                self.cursor_to(at);
+                self.left_button(false, false);
+                self.pen = None;
+                self.st.scene.pressure = 1.0;
+            }
+        }
+    }
+
     /// True when the pointer should go to egui (panels, popups) instead of the 3D viewport.
     /// The central panel itself is an egui area, so `wants_pointer_input()` cannot be used here:
     /// the cursor is "over the viewport" when it is inside the central rect and no popup is open.
@@ -595,7 +732,38 @@ impl App {
     }
 }
 
+static WAKE: std::sync::OnceLock<winit::event_loop::EventLoopProxy<()>> = std::sync::OnceLock::new();
+
+/// Wake the window from a worker thread: it waits for events, and the next frame picks the result up.
+pub(crate) fn wake() {
+    if let Some(p) = WAKE.get() {
+        let _ = p.send_event(());
+    }
+}
+
 impl ApplicationHandler for App {
+    fn user_event(&mut self, _: &ActiveEventLoop, _: ()) {
+        if let Some(g) = &self.gfx {
+            g.window.request_redraw();
+        }
+    }
+
+    /// Frames are drawn on demand: on input, when a worker wakes the window, when egui asks for one (now or after a
+    /// delay: animations, the blinking cursor) or while the renderer refines (path tracing, loading stripes).
+    fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        match self.next_frame {
+            Some(t) if std::time::Instant::now() >= t => {
+                self.next_frame = None;
+                if let Some(g) = &self.gfx {
+                    g.window.request_redraw();
+                }
+                el.set_control_flow(ControlFlow::Wait);
+            }
+            Some(t) => el.set_control_flow(ControlFlow::WaitUntil(t)),
+            None => el.set_control_flow(ControlFlow::Wait),
+        }
+    }
+
     fn resumed(&mut self, el: &ActiveEventLoop) {
         if self.gfx.is_some() {
             return;
@@ -626,8 +794,14 @@ impl ApplicationHandler for App {
             format: renderer.format(),
             width: size.width.max(1),
             height: size.height.max(1),
-            present_mode: wgpu::PresentMode::AutoVsync,
-            desired_maximum_frame_latency: 2,
+            // the newest frame replaces a queued one instead of waiting behind it: the picture follows the pointer
+            // with the least delay, without tearing
+            present_mode: if renderer.present_modes.contains(&wgpu::PresentMode::Mailbox) {
+                wgpu::PresentMode::Mailbox
+            } else {
+                wgpu::PresentMode::AutoVsync
+            },
+            desired_maximum_frame_latency: 1,
             alpha_mode: wgpu::CompositeAlphaMode::Auto,
             view_formats: vec![],
         };
@@ -645,7 +819,16 @@ impl ApplicationHandler for App {
             window.theme(),
             None,
         );
-        self.gfx = Some(Gfx { window, surface, config, renderer, gui, egui_state });
+        if std::env::var_os("SHARD_NO_WINTAB").is_none() {
+            use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            if let Some(RawWindowHandle::Win32(h)) = window.window_handle().ok().map(|h| h.as_raw()) {
+                self.tablet = wintab::Wintab::open(h.hwnd.get());
+                if let Some(t) = &self.tablet {
+                    eprintln!("[tablet] Wintab, {} pressure levels", t.levels());
+                }
+            }
+        }
+        self.gfx = Some(Gfx { window, surface, config, renderer, gui, egui_state, preview: renderer::Preview::default() });
     }
 
     fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, ev: WindowEvent) {
@@ -654,7 +837,8 @@ impl ApplicationHandler for App {
         if let Some(g) = &mut self.gfx {
             let r = g.egui_state.on_window_event(&g.window, &ev);
             consumed = r.consumed;
-            if r.repaint {
+            // egui-winit asks for a repaint after every redraw too: that one would keep frames coming forever
+            if r.repaint && !matches!(ev, WindowEvent::RedrawRequested) {
                 g.window.request_redraw();
             }
         }
@@ -677,27 +861,13 @@ impl ApplicationHandler for App {
                 let down = *state == ElementState::Pressed;
                 let over_ui = self.pointer_over_ui();
                 match button {
-                    MouseButton::Left => {
-                        let quick = down && !over_ui && !self.mods.alt_key() && {
-                            let vp = self.viewport_ndc().map(|(ndc, aspect, _)| (ndc, aspect));
-                            self.st.quick_takes_click(vp)
-                        };
-                        if down && !over_ui && !quick {
-                            self.left = true;
-                            if !self.mods.alt_key() {
-                                if let Some((ndc, aspect, vp)) = self.viewport_ndc() {
-                                    self.painting = true;
-                                    self.prev_ndc = self.st.paint_begin(aspect, vp, ndc);
-                                }
-                            }
+                    MouseButton::Left if self.pen.is_none() => {
+                        if down {
+                            self.st.scene.pressure = self.tablet.as_mut().and_then(|t| t.poll()).unwrap_or(1.0);
                         }
+                        self.left_button(down, over_ui);
                         if !down {
-                            self.left = false;
-                            if self.painting {
-                                self.st.end_stroke();
-                            }
-                            self.painting = false;
-                            self.prev_ndc = None;
+                            self.st.scene.pressure = 1.0;
                         }
                     }
                     MouseButton::Right => {
@@ -718,32 +888,19 @@ impl ApplicationHandler for App {
                     _ => {}
                 }
             }
-            WindowEvent::CursorMoved { position, .. } => {
-                self.last_cursor = self.cursor;
-                self.cursor = Vec2::new(position.x as f32, position.y as f32);
-                let d = self.cursor - self.last_cursor;
-                let cam = &mut self.st.scene.cam;
-                if self.mods.shift_key() && self.right {
-                    // Shift + right drag: rotate the environment (lighting, reflections, background)
-                    self.st.env_yaw += d.x * 0.008;
-                    self.st.status = format!("Environment rotation {:.0}°", self.st.env_yaw.to_degrees().rem_euclid(360.0));
-                } else if self.mods.alt_key() && self.left {
-                    cam.yaw -= d.x * 0.008;
-                    cam.pitch = (cam.pitch + d.y * 0.008).clamp(-1.5, 1.5);
-                } else if self.mods.alt_key() && self.right {
-                    cam.dist = (cam.dist * (1.0 + d.y * 0.01)).clamp(0.3, 50.0);
-                } else if self.mods.alt_key() && self.middle {
-                    let s = cam.dist * 0.0015;
-                    let right = Vec3::new(cam.yaw.cos(), 0.0, -cam.yaw.sin());
-                    cam.target += (-right * d.x + Vec3::Y * d.y) * s;
-                } else if self.painting && self.left {
-                    if let Some((ndc, aspect, vp)) = self.viewport_ndc() {
-                        self.prev_ndc = self.st.paint_move(aspect, vp, ndc, self.prev_ndc);
-                    } else {
-                        self.prev_ndc = None;
+            WindowEvent::CursorMoved { position, .. } if self.pen.is_none() => {
+                if self.painting {
+                    if let Some(p) = self.tablet.as_mut().and_then(|t| t.poll()) {
+                        self.st.scene.pressure = p;
+                        if std::env::var_os("SHARD_TRACE_TABLET").is_some() {
+                            eprintln!("[tablet] pressure {p:.3}");
+                        }
                     }
                 }
+                self.cursor_to(Vec2::new(position.x as f32, position.y as f32));
             }
+            WindowEvent::Touch(t) => self.pen_event(t),
+            WindowEvent::CursorLeft { .. } => self.st.pointer_px = None,
             WindowEvent::MouseWheel { delta, .. } if !self.pointer_over_ui() => {
                 let y = match delta {
                     MouseScrollDelta::LineDelta(_, y) => *y,
@@ -757,6 +914,11 @@ impl ApplicationHandler for App {
                     eprintln!("[key] {:?} repeat={} ctrl={} alt={}", event.logical_key, event.repeat, self.mods.control_key(), self.mods.alt_key());
                 }
                 let over_vp = self.viewport_ndc().is_some();
+                // MATERIAL mode: the graph's keys first; layer and paint keys do not reach the hidden layer stack
+                let in_graph = self.st.in_graph();
+                if in_graph && self.st.graph_key(&event.logical_key, self.mods, event.repeat) {
+                    return;
+                }
                 let b = &mut self.st.scene.brush;
                 match event.logical_key.as_ref() {
                     // Painter shortcuts (docs/PAINTER_REFERENCE.md 12.19): C / Shift+C channel, B / Shift+B mesh map,
@@ -765,24 +927,26 @@ impl ApplicationHandler for App {
                     Key::Character("z") | Key::Character("Z") if self.mods.control_key() => self.st.undo(),
                     Key::Character("y") | Key::Character("Y") if self.mods.control_key() => self.st.redo(),
                     // Painter: Duplicate Ctrl+D, Group Ctrl+G, Delete Del, Copy / Cut / Paste Ctrl+C / X / V
-                    Key::Character("d") | Key::Character("D") if self.mods.control_key() && !self.mods.shift_key() => {
+                    Key::Character("d") | Key::Character("D") if self.mods.control_key() && !self.mods.shift_key() && !in_graph => {
                         self.st.layer_action(ui::LayerAction::Duplicate)
                     }
-                    Key::Character("g") | Key::Character("G") if self.mods.control_key() => {
+                    Key::Character("g") | Key::Character("G") if self.mods.control_key() && !in_graph => {
                         self.st.layer_action(ui::LayerAction::Group)
                     }
-                    Key::Named(NamedKey::Delete) => self.st.layer_action(ui::LayerAction::Delete),
+                    Key::Named(NamedKey::Delete) if !in_graph => self.st.layer_action(ui::LayerAction::Delete),
+                    Key::Named(NamedKey::F8) if !event.repeat => self.st.open_bake(),
                     Key::Named(NamedKey::F9) if !event.repeat => self.st.set_painting(),
                     Key::Named(NamedKey::F10) if !event.repeat => self.st.set_rendering(),
-                    Key::Character("c") | Key::Character("C") if self.mods.control_key() && !self.mods.alt_key() => {
+                    Key::Character("c") | Key::Character("C") if self.mods.control_key() && !self.mods.alt_key() && !in_graph => {
                         self.st.layer_action(ui::LayerAction::Copy)
                     }
-                    Key::Character("x") | Key::Character("X") if self.mods.control_key() => {
+                    Key::Character("x") | Key::Character("X") if self.mods.control_key() && !in_graph => {
                         self.st.layer_action(ui::LayerAction::Cut)
                     }
-                    Key::Character("v") | Key::Character("V") if self.mods.control_key() && !self.mods.alt_key() => {
+                    Key::Character("v") | Key::Character("V") if self.mods.control_key() && !self.mods.alt_key() && !in_graph => {
                         self.st.layer_action(ui::LayerAction::Paste)
                     }
+                    Key::Character("n") | Key::Character("N") if self.mods.control_key() && !event.repeat => self.st.open_new_project(),
                     // Painter: Save Ctrl+S, Save as Ctrl+Shift+S
                     // Painter: Export Textures Ctrl+Shift+E
                     Key::Character("e") | Key::Character("E") if self.mods.control_key() && self.mods.shift_key() => {
@@ -819,16 +983,18 @@ impl ApplicationHandler for App {
                     }
                     Key::Character("[") => b.radius = (b.radius * 0.8).max(1.0),
                     Key::Character("]") => b.radius = (b.radius * 1.25).min(256.0),
-                    Key::Character("1") => self.st.scene.tool = Tool::Paint,
-                    Key::Character("2") => self.st.scene.tool = Tool::Eraser,
+                    Key::Character("1") if !in_graph => self.st.scene.tool = Tool::Paint,
+                    Key::Character("2") if !in_graph => self.st.scene.tool = Tool::Eraser,
                     _ => {}
                 }
             }
             WindowEvent::RedrawRequested => self.redraw(el),
             _ => {}
         }
-        if let Some(g) = &self.gfx {
-            g.window.request_redraw();
+        if !matches!(ev, WindowEvent::RedrawRequested) {
+            if let Some(g) = &self.gfx {
+                g.window.request_redraw();
+            }
         }
     }
 }
@@ -841,7 +1007,47 @@ impl App {
         let raw = g.egui_state.take_egui_input(&g.window);
         let mut out = g.gui.ctx.run(raw, |c| self.st.draw(c));
         let t_draw = frame_t0.elapsed();
+        // SHARD_TRACE_REPAINT=1: who asked for the next frame
+        if std::env::var_os("SHARD_TRACE_REPAINT").is_some() {
+            static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+            let t = T0.get_or_init(std::time::Instant::now).elapsed().as_secs_f32();
+            for c in g.gui.ctx.repaint_causes() {
+                eprintln!("[repaint] {t:.1}s {c}");
+            }
+        }
         g.egui_state.handle_platform_output(&g.window, std::mem::take(&mut out.platform_output));
+        // automation: a picture of this frame, drawn a second time into a texture that can be read back
+        let shots = self.st.take_shots();
+        if !shots.is_empty() {
+            let size = (g.config.width.max(1), g.config.height.max(1));
+            let tex = g.renderer.offscreen_target(size);
+            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let aspect = (size.0 as f32 / size.1 as f32).max(0.01);
+            if !self.st.scene_hidden {
+                g.renderer.render(&view, size, None, self.st.scene.cam.view_proj(aspect), self.st.scene.cam.eye());
+            }
+            let mut copy = out.clone();
+            copy.textures_delta.free.clear();
+            out.textures_delta.set.clear();
+            g.gui.paint(&g.renderer.device, &g.renderer.queue, &view, size, self.st.scene_hidden.then(theme::clear_color), copy);
+            let mut rgba = g.renderer.read_texture(&tex, size);
+            // the window's format is usually BGRA: the picture is RGBA
+            if matches!(g.renderer.format(), wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb) {
+                rgba.chunks_exact_mut(4).for_each(|px| px.swap(0, 2));
+            }
+            let answer = control::png(size.0, size.1, &rgba).map(|png| serde_json::json!({ "width": size.0, "height": size.1, "png_base64": control::base64(&png) }));
+            for s in shots {
+                let _ = s.send(answer.clone());
+            }
+        }
+        match out.viewport_output.get(&egui::ViewportId::ROOT).map(|v| v.repaint_delay) {
+            Some(d) if d.is_zero() => g.window.request_redraw(),
+            Some(d) if d < std::time::Duration::from_secs(3600) => {
+                let t = std::time::Instant::now() + d;
+                self.next_frame = Some(self.next_frame.map_or(t, |n| n.min(t)));
+            }
+            _ => {}
+        }
         if self.st.quit {
             el.exit();
             return;
@@ -857,15 +1063,28 @@ impl App {
         }
         let t_a = std::time::Instant::now();
         apply_cmds(&mut g.renderer, &mut self.st);
+        render_graph_preview(&mut g.renderer, &mut g.preview, &mut g.gui, &mut self.st);
         let t_cmds = t_a.elapsed();
         let t_b = std::time::Instant::now();
-        g.renderer.sync_textures(&mut self.st.scene.texs);
+        let hidden = self.st.scene_hidden;
+        if !hidden {
+            g.renderer.sync_textures(&mut self.st.scene.texs);
+        }
         let t_sync = t_b.elapsed();
         let aspect = (g.config.width as f32 / g.config.height.max(1) as f32).max(0.01);
         let vp = self.st.scene.cam.view_proj(aspect);
         let eye = self.st.scene.cam.eye();
         let size = (g.config.width, g.config.height);
         match g.surface.get_current_texture() {
+            Ok(frame) if hidden => {
+                let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
+                g.gui.paint(&g.renderer.device, &g.renderer.queue, &view, size, Some(theme::clear_color()), out);
+                frame.present();
+                if self.st.config.show_stats {
+                    self.st.stats.frame(frame_t0.elapsed(), None);
+                    g.window.request_redraw();
+                }
+            }
             Ok(frame) => {
                 let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
                 // the scene is the background of the program: it fills the window, egui is laid over it
@@ -902,6 +1121,9 @@ impl App {
                 }
                 g.gui.paint(&g.renderer.device, &g.renderer.queue, &view, size, None, out);
                 frame.present();
+                if let Some(t) = self.moved_at.take().filter(|_| std::env::var_os("SHARD_TRACE_LATENCY").is_some()) {
+                    eprintln!("[latency] move -> present {:.1} ms (frame {:.1} ms)", t.elapsed().as_secs_f64() * 1e3, frame_t0.elapsed().as_secs_f64() * 1e3);
+                }
                 // statistics overlay: the viewport keeps drawing while it is shown, so the FPS is the real rate
                 let show = self.st.config.show_stats;
                 // the sampler also feeds the video memory of the status bar: always on (once a second)
@@ -1329,8 +1551,15 @@ fn main() {
     if let Some(p) = ask {
         st.ask_recovery(p);
     }
+    if st.automation_wanted() {
+        st.status = match control::start() {
+            Ok(port) => format!("Automation on (127.0.0.1:{port})"),
+            Err(e) => format!("Automation could not start: {e}"),
+        };
+    }
     let el = EventLoop::new().expect("event loop");
-    el.set_control_flow(ControlFlow::Poll);
+    el.set_control_flow(ControlFlow::Wait);
+    let _ = WAKE.set(el.create_proxy());
     let mut app = App {
         st,
         gfx: None,
@@ -1344,6 +1573,10 @@ fn main() {
         right_press: None,
         middle: false,
         prev_ndc: None,
+        pen: None,
+        moved_at: None,
+        tablet: None,
+        next_frame: None,
     };
     el.run_app(&mut app).expect("run");
 }

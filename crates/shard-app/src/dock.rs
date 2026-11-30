@@ -38,6 +38,12 @@ pub enum Pane {
     GraphParameters,
     Outputs,
     View2d,
+    // BAKE mode
+    BakeTextureSets,
+    MeshMapBakers,
+    BakeCommonSettings,
+    MeshMapSettings,
+    BakingLog,
 }
 
 impl Pane {
@@ -57,6 +63,9 @@ impl Pane {
     /// The windows of MATERIAL mode, in the order of its Window > Views menu.
     pub const MATERIAL: [Pane; 9] =
         [Pane::Nodes, Pane::Preview3d, Pane::NodeProperties, Pane::GraphParameters, Pane::Outputs, Pane::View2d, Pane::History, Pane::Assets, Pane::Log];
+
+    /// The windows of BAKE mode, in the order of its Window > Views menu.
+    pub const BAKE: [Pane; 4] = [Pane::BakeTextureSets, Pane::MeshMapBakers, Pane::BakeCommonSettings, Pane::BakingLog];
 
     /// The windows of the default layout (the others open from the right strip or Window > Views).
     pub const DEFAULT: [Pane; 9] = [
@@ -88,14 +97,19 @@ impl Pane {
             Pane::GraphParameters => "Graph Parameters",
             Pane::Outputs => "Outputs",
             Pane::View2d => "2D View",
+            Pane::BakeTextureSets => "Texture Set List",
+            Pane::MeshMapBakers => "Mesh Map Bakers",
+            Pane::BakeCommonSettings => "Bake Settings",
+            Pane::MeshMapSettings => "Mesh Map Settings",
+            Pane::BakingLog => "Baking Log",
         }
     }
 
     /// Where a window comes back when it was closed: the side it starts on in the default layout.
     fn home(self) -> usize {
         match self {
-            Pane::TextureSetList | Pane::TextureSetSettings | Pane::History | Pane::Nodes => LEFT,
-            Pane::Assets | Pane::Log => BOTTOM,
+            Pane::TextureSetList | Pane::TextureSetSettings | Pane::History | Pane::Nodes | Pane::BakeTextureSets | Pane::MeshMapBakers => LEFT,
+            Pane::Assets | Pane::Log | Pane::BakingLog => BOTTOM,
             _ => RIGHT,
         }
     }
@@ -203,34 +217,89 @@ pub fn default_layout() -> Dock {
     }
 }
 
-/// MATERIAL mode's arrangement: nodes on the left, the 3D preview over the node's properties on the right.
-pub fn material_layout() -> Dock {
+/// The viewport first: one column on the right (sets, layers, properties); the other windows open from the strip.
+pub fn focused_layout() -> Dock {
     let slot = |tabs: Vec<Pane>, weight: f32| Slot { tabs, active: 0, weight };
     Dock {
         sides: [
-            vec![slot(vec![Pane::Nodes], 1.0)],
-            vec![slot(vec![Pane::Preview3d], 0.9), slot(vec![Pane::NodeProperties, Pane::GraphParameters], 1.0)],
-            vec![slot(vec![Pane::Log], 1.0)],
+            Vec::new(),
+            vec![
+                slot(vec![Pane::TextureSetList, Pane::TextureSetSettings], 0.35),
+                slot(vec![Pane::Layers], 1.0),
+                slot(vec![Pane::Properties, Pane::DisplaySettings, Pane::ShaderSettings], 0.8),
+            ],
+            Vec::new(),
         ],
-        size: [220.0, 340.0, 180.0],
+        size: [340.0, 400.0, 230.0],
         floats: Vec::new(),
         st: Interaction::default(),
     }
 }
 
-fn layout_path(material: bool) -> Option<std::path::PathBuf> {
+/// MATERIAL mode's arrangement: the node library (with outputs, log and graph parameters) over the node's
+/// properties on the left, the 3D preview over the 2D view on the right, the graph between them.
+pub fn material_layout() -> Dock {
+    let slot = |tabs: Vec<Pane>, weight: f32| Slot { tabs, active: 0, weight };
+    Dock {
+        sides: [
+            vec![slot(vec![Pane::Nodes, Pane::Outputs, Pane::Log, Pane::GraphParameters], 1.0), slot(vec![Pane::NodeProperties], 1.6)],
+            vec![slot(vec![Pane::Preview3d], 1.0), slot(vec![Pane::View2d], 1.0)],
+            Vec::new(),
+        ],
+        size: [330.0, 480.0, 180.0],
+        floats: Vec::new(),
+        st: Interaction::default(),
+    }
+}
+
+/// BAKE mode's arrangement: the texture sets over the bakers on the left, the settings on the right, the log under
+/// the viewports.
+pub fn bake_layout() -> Dock {
+    let slot = |tabs: Vec<Pane>, weight: f32| Slot { tabs, active: 0, weight };
+    Dock {
+        sides: [
+            vec![slot(vec![Pane::BakeTextureSets], 0.8), slot(vec![Pane::MeshMapBakers], 1.0)],
+            vec![slot(vec![Pane::BakeCommonSettings], 1.0)],
+            vec![slot(vec![Pane::BakingLog], 1.0)],
+        ],
+        size: [300.0, 380.0, 170.0],
+        floats: Vec::new(),
+        st: Interaction::default(),
+    }
+}
+
+/// Which mode an arrangement belongs to (each is saved in its own file).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LayoutKind {
+    Texture,
+    Material,
+    Bake,
+}
+
+fn layout_path(kind: LayoutKind) -> Option<std::path::PathBuf> {
     // a new name: the arrangement of the previous window system (layout.json) does not apply any more
-    Some(crate::config::config_dir()?.join(if material { "windows_material.json" } else { "windows.json" }))
+    let name = match kind {
+        LayoutKind::Texture => "windows.json",
+        // _3: the arrangement agreed after testing replaced the earlier ones
+        LayoutKind::Material => "windows_material_3.json",
+        LayoutKind::Bake => "windows_bake.json",
+    };
+    Some(crate::config::config_dir()?.join(name))
+}
+
+/// The saved arrangement of a mode, if there is one.
+pub fn load_layout_of(kind: LayoutKind) -> Option<Dock> {
+    parse_layout(&std::fs::read_to_string(layout_path(kind)?).ok()?)
 }
 
 /// The saved arrangement, if there is one.
 pub fn load_layout() -> Option<Dock> {
-    parse_layout(&std::fs::read_to_string(layout_path(false)?).ok()?)
+    load_layout_of(LayoutKind::Texture)
 }
 
 /// MATERIAL mode's saved arrangement, if there is one.
 pub fn load_material_layout() -> Option<Dock> {
-    parse_layout(&std::fs::read_to_string(layout_path(true)?).ok()?)
+    load_layout_of(LayoutKind::Material)
 }
 
 pub fn parse_layout(json: &str) -> Option<Dock> {
@@ -262,15 +331,15 @@ pub fn layout_json(d: &Dock) -> Option<String> {
 }
 
 pub fn save_layout_json(json: &str) {
-    save_layout_to(false, json);
+    save_layout_to(LayoutKind::Texture, json);
 }
 
 pub fn save_material_layout_json(json: &str) {
-    save_layout_to(true, json);
+    save_layout_to(LayoutKind::Material, json);
 }
 
-fn save_layout_to(material: bool, json: &str) {
-    let Some(p) = layout_path(material) else { return };
+pub fn save_layout_to(kind: LayoutKind, json: &str) {
+    let Some(p) = layout_path(kind) else { return };
     if let Some(dir) = p.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
@@ -480,9 +549,10 @@ impl Dock {
             if floating {
                 theme::glow(&p, r, Color32::BLACK, 0.55, 20);
             }
-            p.rect_filled(r, 0.0, theme::PANEL);
+            let rc = theme::radius_card();
+            p.rect_filled(r, rc as f32, theme::PANEL);
             let hdr = Rect::from_min_size(r.min, vec2(r.width(), HEADER));
-            p.rect_filled(hdr.shrink(theme::WINDOW_STROKE), 0.0, theme::PANEL_ALT);
+            p.rect_filled(hdr.shrink(theme::WINDOW_STROKE), egui::CornerRadius { nw: rc, ne: rc, sw: 0, se: 0 }, theme::PANEL_ALT);
             p.hline(hdr.x_range(), hdr.max.y, Stroke::new(1.0, theme::BORDER));
             // title or tabs; each is a handle
             let x_room = if locked { 6.0 } else { 30.0 };
@@ -543,7 +613,7 @@ impl Dock {
                 child.set_clip_rect(inner.intersect(r));
                 body(&mut child, pane);
             }
-            p.rect_stroke(r, 0.0, Stroke::new(theme::WINDOW_STROKE, theme::BORDER), egui::StrokeKind::Inside);
+            p.rect_stroke(r, theme::radius_card() as f32, Stroke::new(theme::WINDOW_STROKE, theme::BORDER), egui::StrokeKind::Inside);
             // corner resize of a floating window
             if floating && !locked {
                 let c = Rect::from_min_max(r.max - vec2(14.0, 14.0), r.max);
@@ -717,10 +787,11 @@ impl Dock {
             let (_, _) = ui.allocate_exact_size(r.size(), Sense::hover());
             let p = ui.painter();
             theme::glow(p, r, Color32::BLACK, 0.6, 24);
-            p.rect_filled(r, 0.0, theme::PANEL);
-            p.rect_filled(Rect::from_min_size(r.min, vec2(r.width(), HEADER)).shrink(theme::WINDOW_STROKE), 0.0, theme::PANEL_ALT);
+            let rc = theme::radius_card();
+            p.rect_filled(r, rc as f32, theme::PANEL);
+            p.rect_filled(Rect::from_min_size(r.min, vec2(r.width(), HEADER)).shrink(theme::WINDOW_STROKE), egui::CornerRadius { nw: rc, ne: rc, sw: 0, se: 0 }, theme::PANEL_ALT);
             p.text(pos2(r.min.x + 10.0, r.min.y + HEADER * 0.5), Align2::LEFT_CENTER, title(pane).to_uppercase(), FontId::proportional(10.0), theme::TEXT);
-            p.rect_stroke(r, 0.0, Stroke::new(theme::WINDOW_STROKE, theme::accent()), egui::StrokeKind::Inside);
+            p.rect_stroke(r, rc as f32, Stroke::new(theme::WINDOW_STROKE, theme::accent()), egui::StrokeKind::Inside);
         });
         let dt = ctx.input(|i| i.stable_dt).min(0.05);
         self.spawn_rain(r, dt);

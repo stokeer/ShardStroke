@@ -4,20 +4,22 @@ ShardStroke is built from the bottom up: data → compositor → painting → vi
 UI. A feature starts only when the layer it stands on is solid, and "done" means measured against the result of
 the original project, not "looks similar".
 
-## Where it stands (0.1.0 preview)
+## Where it stands (0.1.x preview)
 
 | Area | State |
 |---|---|
-| Opening projects of the industry-standard texturing software, its materials, OBJ meshes | Works: layer stack, masks, fills, effects and the saved texture sets |
+| Opening projects of the industry-standard texturing software, its materials, meshes | Works: layer stack, masks, fills, effects and the saved texture sets; meshes from FBX, glTF, USD, OBJ, PLY, STL, 3MF, COLLADA, Alembic |
 | Layer compositor (blend modes, masks, fills, levels) | Most blend modes and effects done; height, opacity and user channels in progress |
-| Procedurals (generators, filters) | Native approximations; exact results when a material authoring tool is installed (optional) |
-| Painting | Texture-space brush with the industry-standard shortcuts; multi-channel painting, symmetry and tablet still to come |
+| Procedurals (generators, filters) | Own GPU filters and generators for new projects; Chimera runs compiled graphs natively (in progress); exact results when a material authoring tool is installed (optional) |
+| Procedural materials (Penumbra) | Node graph editor (92 node types), live thumbnails, 2D view and 3D preview; procedural layers linked to their graph; save as material; linked copies |
+| Painting | Paint layers with colour, height, roughness and metallic, all shown live while painting and measured against the reference; pen pressure (Windows Ink, Wintab); angle, follow path, jitter; own alphas and image alphas; brush outline in the viewport. Symmetry, lazy mouse and the remaining tools still to come |
 | Projections | UV fill done; planar, tri-planar, spherical and cylindrical in progress |
 | Viewport | Real-time PBR (HDRI, bloom, tone mapping, MSAA) and a path tracer |
-| Bake (mesh maps) | Reads the maps saved in the project; own bakers still to come |
+| Bake (mesh maps) | Reads the maps saved in the project; GPU baker from the mesh or a high-poly source, per texture set |
 | Export | Templates (Arma Reforger BCR/NMO, PBR Metallic Roughness, Unreal, Unity HDRP, glTF); PNG, TGA, JPEG, TIFF, BMP, EXR |
 | Interface | Familiar layout with dockable panels, History, Log, Display and Shader settings, quick panel |
-| Own project format | `.shard` save/open, autosave backups |
+| Own project format | `.shard` save/open (layers and material graphs), autosave backups |
+| Automation | Optional local MCP server for the material graphs (off by default, keyed, localhost only) |
 
 ## Next, in order
 
@@ -25,10 +27,9 @@ the original project, not "looks similar".
    remaining blend modes and channels, resolution and colour management.
 2. **Faithful content**: non-UV projections, geometry masks, padding, smart materials and masks, instance layers,
    a native procedural engine.
-3. **Real painting**: multi-channel painting, a faithful brush engine, the full tool set, painting on masks,
-   symmetry, lazy mouse, quick mask, tablet pressure, brush presets.
-4. **See and produce**: 2D UV view, display settings, shaders, shadows and ambient occlusion, mesh map bakers,
-   FBX / glTF / USD import, UDIM.
+3. **Real painting**: the remaining channels (normal, opacity, emissive), the full tool set (projection, polygon
+   fill, smudge, clone), symmetry, lazy mouse, quick mask, pressure curves, brush presets.
+4. **See and produce**: 2D UV view, display settings, shaders, shadows and ambient occlusion, UDIM.
 5. **Complete shell**: full Layers panel, Texture Set Settings, layouts, New Project, welcome screen.
 
 ## Beyond the standard
@@ -44,5 +45,8 @@ the original project, not "looks similar".
 | Better colour/ID selection, mask logic operations | Planned |
 | Project snapshots and versions, command palette (Ctrl+K) | Planned |
 | Live preview of every resource in the shelf | Planned |
-| Native node editor for procedurals | Planned |
+| Native node editor for procedurals | Working (Penumbra) |
+| Own filter and generator library 2.0 (GPU, own random generator and sources) for new projects; imported projects keep a measured compatibility layer | First filters and generators working |
+| Every brush channel live while painting, no waiting for the compositor | Done |
+| Automation of the running app through MCP | Working for material graphs |
 | Live link: reload exported textures in the game engine | Planned |

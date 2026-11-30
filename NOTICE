@@ -16,6 +16,14 @@ Third-party software distributed in the release packages (not in the source repo
 - Intel Open Image Denoise 2.5.1, Copyright Intel Corporation, Apache License 2.0
   (third_party/oidn/LICENSE.txt and its third-party-programs files).
 
+Open-source libraries used as dependencies (fetched by Cargo, not copied into this repository):
+- TextureCraft mesh-map baker, its GPU tracer and its USD mesh reader (texturecraft-bake, texturecraft-render,
+  texturecraft-geom, texturecraft-core, texturecraft-formats), Copyright the TextureCraft
+  contributors, MIT OR Apache-2.0 (https://github.com/storytold/texturecraft).
+- craft-mesh (mesh file readers: FBX, glTF, OBJ, PLY, STL, 3MF, COLLADA, Alembic) and craft-usd (USD layers),
+  Copyright the Craft
+  contributors, Apache-2.0 (https://github.com/storytold/craft-libs).
+
 Fonts in the source repository (crates/shard-app/assets/fonts, licence files next to them):
 - JetBrains Mono, Copyright The JetBrains Mono Project Authors, SIL Open Font License 1.1.
 - Silkscreen, Copyright The Silkscreen Project Authors, SIL Open Font License 1.1.

@@ -27,22 +27,22 @@ Codenames: **Umbra** (painting), **Penumbra** (procedural authoring), **Chimera*
 | BLD. Blend modes | 10 | 6 | 1 |  |  | 3 |  |
 | EFX. Effects | 25 | 7 | 5 | 6 | 1 | 4 | 2 |
 | PRO. Projections | 11 | 1 | 2 |  |  | 8 |  |
-| TLS. Painting tools | 22 |  | 3 | 1 |  | 18 |  |
-| BRS. Brushes, alphas, stencils | 12 |  | 3 |  | 1 | 8 |  |
+| TLS. Painting tools | 22 |  | 5 | 1 |  | 16 |  |
+| BRS. Brushes, alphas, stencils | 12 |  | 6 |  | 1 | 5 |  |
 | SUB. Procedurals (Chimera) | 18 | 5 | 3 | 5 |  | 5 |  |
 | RES. Resources and shelf | 13 | 3 | 3 |  |  | 7 |  |
-| BAK. Mesh map baking | 19 | 1 |  |  |  | 18 |  |
+| BAK. Mesh map baking | 19 | 1 | 4 | 5 |  | 9 |  |
 | VPT. Viewport, camera and display | 21 | 1 | 9 |  |  | 11 |  |
 | RND. Shaders and rendering | 11 | 2 |  |  |  | 9 |  |
 | CLR. Color management | 6 |  | 1 |  |  | 5 |  |
 | EXP. Export | 12 |  | 5 |  |  | 7 |  |
 | UI. Interface | 20 | 1 | 16 |  |  | 3 |  |
 | SCR. Scripting and plugins | 5 |  | 1 |  |  | 4 |  |
-| PRF. Performance and engine | 7 | 3 | 2 |  |  | 2 |  |
-| PLS. Beyond the reference | 16 |  | 4 |  |  | 10 | 2 |
-| **Total** | **304** | **42** | **80** | **14** | **4** | **160** | **4** |
+| PRF. Performance and engine | 8 | 4 | 2 |  |  | 2 |  |
+| PLS. Beyond the reference | 18 | 1 | 6 |  |  | 9 | 2 |
+| **Total** | **307** | **44** | **91** | **19** | **4** | **145** | **4** |
 
-Coverage (done, partial, approx or read): 140/304 (46%). Only `done`: 42/304.
+Coverage (done, partial, approx or read): 158/307 (51%). Only `done`: 44/307.
 
 ## PRJ. Projects and files
 
@@ -201,7 +201,7 @@ Coverage (done, partial, approx or read): 140/304 (46%). Only `done`: 42/304.
 | ID | Feature | Status |
 |---|---|---|
 | TLS-01 | Paint (1): brush, size, flow, opacity, spacing, hardness | `partial` |
-| TLS-02 | Paint all channels at once (color, height, roughness, metallic, normal, opacity, emissive) | `planned` |
+| TLS-02 | Paint all channels at once (color, height, roughness, metallic, normal, opacity, emissive) | `partial` |
 | TLS-03 | Eraser (2) with channel selection | `partial` |
 | TLS-04 | Projection (3): tiling mode, grayscale, texture | `planned` |
 | TLS-05 | Polygon fill (4): triangle, polygon, element, UV island | `planned` |
@@ -213,7 +213,7 @@ Coverage (done, partial, approx or read): 140/304 (46%). Only `done`: 42/304.
 | TLS-11 | Quick mask (Y, U, Ctrl+Shift+I) | `planned` |
 | TLS-12 | Mirror and radial symmetry (L), offset, panel | `planned` |
 | TLS-13 | Lazy mouse (D), straight lines (Shift+LMB), resume stroke (A) | `planned` |
-| TLS-14 | Pen / tablet: pressure on size and flow, curves, minimums | `planned` |
+| TLS-14 | Pen / tablet: pressure on size and flow, curves, minimums | `partial` |
 | TLS-15 | Size / hardness / flow / rotation with the mouse (Ctrl+RMB / Ctrl+LMB), `[` `]` | `partial` |
 | TLS-16 | Invert grayscale (X), ignore stencil (N) | `planned` |
 | TLS-17 | Paint in a mask (automatic tool switch, brush color follows the mask) | `planned` |
@@ -229,16 +229,16 @@ Coverage (done, partial, approx or read): 140/304 (46%). Only `done`: 42/304.
 |---|---|---|
 | BRS-01 | Brush parameters: size, flow, stroke opacity, spacing, hardness, angle, jitter | `partial` |
 | BRS-02 | Brush projection: alignment (tangent / wrap), backface culling, size space | `planned` |
-| BRS-03 | Alphas: attributes, color spaces, resolution, parameters | `planned` |
+| BRS-03 | Alphas: attributes, color spaces, resolution, parameters | `partial` |
 | BRS-04 | Stencils (S+LMB), tiling mode, display opacity | `partial` |
 | BRS-05 | Brush / tool presets (276 in the shelf) | `read` |
 | BRS-06 | Import ABR brushes | `planned` |
 | BRS-07 | Dynamic strokes (stamp index, time, random seed) | `planned` |
 | BRS-08 | Particles: emitters and receivers | `planned` |
-| BRS-09 | Brush material: channels, material mode, source per channel | `planned` |
+| BRS-09 | Brush material: channels, material mode, source per channel | `partial` |
 | BRS-10 | Stroke and sphere preview in the properties panel | `planned` |
 | BRS-11 | Text / font in brushes and fills, advanced properties | `partial` |
-| BRS-12 | Brush preview: full, outline, crosshair | `planned` |
+| BRS-12 | Brush preview: full, outline, crosshair | `partial` |
 
 ## SUB. Procedurals (Chimera)
 
@@ -286,20 +286,20 @@ Coverage (done, partial, approx or read): 140/304 (46%). Only `done`: 42/304.
 | ID | Feature | Status |
 |---|---|---|
 | BAK-01 | Read the baked mesh maps of a project (normal, AO, curvature, position, ID...) | `done` |
-| BAK-02 | Normal baker | `planned` |
-| BAK-03 | World space normal baker | `planned` |
+| BAK-02 | Normal baker | `approx` |
+| BAK-03 | World space normal baker | `approx` |
 | BAK-04 | ID baker (color / material / mesh) | `planned` |
-| BAK-05 | Ambient occlusion baker (rays, distances, spread, ground plane...) | `planned` |
-| BAK-06 | Curvature baker (from mesh / from normal map) | `planned` |
-| BAK-07 | Position baker | `planned` |
+| BAK-05 | Ambient occlusion baker (rays, distances, spread, ground plane...) | `approx` |
+| BAK-06 | Curvature baker (from mesh / from normal map) | `approx` |
+| BAK-07 | Position baker | `approx` |
 | BAK-08 | Thickness baker | `planned` |
 | BAK-09 | Height baker | `planned` |
 | BAK-10 | Bent normals baker | `planned` |
 | BAK-11 | Opacity baker | `planned` |
-| BAK-12 | Common settings: size, anti-aliasing, dilation, high poly, match by name, suffixes | `planned` |
-| BAK-13 | Cage: distance, front / rear, relative to bounding box, auto cage | `planned` |
-| BAK-14 | Skew correction: painting, edge protection, auto re-bake | `planned` |
-| BAK-15 | Bake mode: split 3D / 2D, list of bakers, log, preview | `planned` |
+| BAK-12 | Common settings: size, anti-aliasing, dilation, high poly, match by name, suffixes | `partial` |
+| BAK-13 | Cage: distance, front / rear, relative to bounding box, auto cage | `partial` |
+| BAK-14 | Skew correction: painting, edge protection, auto re-bake | `partial` |
+| BAK-15 | Bake mode: split 3D / 2D, list of bakers, log, preview | `partial` |
 | BAK-16 | Baking per UV tile / selection, sync between texture sets, link groups | `planned` |
 | BAK-17 | GPU ray tracing | `planned` |
 | BAK-18 | High-poly cache, save the preprocessed scene | `planned` |
@@ -421,6 +421,7 @@ Coverage (done, partial, approx or read): 140/304 (46%). Only `done`: 42/304.
 | PRF-05 | VRAM budget, block compression, virtual textures | `planned` |
 | PRF-06 | Automatic fidelity measurement against reference projects (`shard-measure`, baseline) | `done` |
 | PRF-07 | Pause engine, computation indicator, viewport statistics | `partial` |
+| PRF-08 | Frames on demand (an idle app draws nothing); the 3D viewport is suspended while covered (MATERIAL mode) | `done` |
 
 ## PLS. Beyond the reference
 
@@ -434,7 +435,7 @@ Coverage (done, partial, approx or read): 140/304 (46%). Only `done`: 42/304.
 | PLS-07 | Project snapshots / versions (go back, compare layers between versions) | `planned` |
 | PLS-08 | Command palette (Ctrl+K) and global search of resources, layers and settings | `planned` |
 | PLS-09 | Live preview of any shelf resource (procedurals rendered instead of glyphs) | `planned` |
-| PLS-10 | Native procedural authoring (Penumbra node editor) | `planned` |
+| PLS-10 | Native procedural authoring (Penumbra node editor) | `partial` |
 | PLS-11 | Seam-aware painting, diffusion padding | `planned` |
 | PLS-12 | Live link: reload exported textures in the game engine | `planned` |
 | PLS-13 | Built-in fidelity diff against exported textures | `planned` |
@@ -442,3 +443,5 @@ Coverage (done, partial, approx or read): 140/304 (46%). Only `done`: 42/304.
 | PLS-16 | Two viewport render modes: real time and full quality (accumulated path tracing) | `partial` |
 | PLS-17 | Quick panel on right click in the viewport | `partial` |
 | PLS-18 | New UI kit (validated clickable mockup being ported) | `partial` |
+| PLS-19 | Native filters and generators 2.0 (GPU, own random generator and sources); compiled graphs kept as a compatibility layer | `partial` |
+| PLS-20 | Automation over MCP: a local, opt-in connection lets an assistant read and build material graphs, render nodes and picture the window live | `done` |

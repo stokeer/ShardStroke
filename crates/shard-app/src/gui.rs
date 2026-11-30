@@ -15,6 +15,17 @@ impl Gui {
         Self { ctx, renderer }
     }
 
+    /// Show a wgpu texture in egui: registers it the first time (`id` None), points `id` at it after.
+    pub fn native_texture(&mut self, device: &wgpu::Device, view: &wgpu::TextureView, id: Option<egui::TextureId>) -> egui::TextureId {
+        match id {
+            Some(id) => {
+                self.renderer.update_egui_texture_from_wgpu_texture(device, view, wgpu::FilterMode::Linear, id);
+                id
+            }
+            None => self.renderer.register_native_texture(device, view, wgpu::FilterMode::Linear),
+        }
+    }
+
     /// Apply texture uploads of an egui frame that will not be painted (e.g. a layout warm-up pass).
     pub fn apply_textures(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, out: &egui::FullOutput) {
         for (id, delta) in &out.textures_delta.set {

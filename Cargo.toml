@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/shard-formats", "crates/shard-model", "crates/shard-compose", "crates/shard-engine", "crates/shard-gpu", "crates/shard-app"]
+members = ["crates/shard-formats", "crates/shard-model", "crates/shard-compose", "crates/shard-engine", "crates/shard-gpu", "crates/shard-app", "crates/shard-mcp"]
 
 [workspace.package]
 version = "0.1.0"

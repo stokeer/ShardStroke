@@ -72,6 +72,8 @@ pub struct MaterialStack {
     pub uid: u64,
     /// `height2NormalMethod` of the texture set (how Painter turns the Height channel into normals).
     pub height_to_normal_method: i64,
+    /// The material's own `uid` (what `baking/baking.ini` keys its per-material settings on, `materialUID`).
+    pub material_uid: u64,
 }
 
 /// Per-material layer stacks of a `.spp` project (`paint/document.bin`).
@@ -132,7 +134,8 @@ pub fn import_project_stacks(path: impl AsRef<Path>) -> Result<Vec<MaterialStack
         }
         let uid = raw_u64(mo.get("sceneMaterialUID"));
         let height_to_normal_method = mo.get("height2NormalMethod").and_then(Value::as_i64).unwrap_or(0);
-        out.push(MaterialStack { name, layers, resolution: res, mesh_maps, uid, height_to_normal_method });
+        let material_uid = raw_u64(mo.get("uid"));
+        out.push(MaterialStack { name, layers, resolution: res, mesh_maps, uid, height_to_normal_method, material_uid });
     }
     Ok(out)
 }
@@ -588,6 +591,7 @@ fn effect(a: &Object) -> Effect {
                 size: raw_floats::<3>(a.get("dddSize")).unwrap_or([1.0; 3]),
                 wrap: a.get("dddWrap").and_then(Value::as_i64).unwrap_or(0) as i32,
             }),
+            graph: None,
         }),
         "DataActionPaint" => EffectKind::Paint(paint_action(a)),
         "DataActionPaintProj" if std::env::var_os("SHARD_NO_PAINT_PROJ").is_none() => EffectKind::Paint(paint_proj_action(a)),

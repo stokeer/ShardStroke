@@ -140,27 +140,31 @@ fn cache_truth(proj: &Project, set: usize, res: u32) -> Option<SetTruth> {
         h: img.height,
         rgba: (0..(img.width * img.height) as usize).flat_map(f).collect(),
     };
-    let byte = |img: &shard_formats::texcache::CacheImage, i: usize, k: usize| (img.get(i, k) * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+    // what the export shows: the cached value over the channel's default where the stack wrote nothing
+    let byte = |img: &shard_formats::texcache::CacheImage, i: usize, k: usize, bit: u32| {
+        (img.get_over(i, k, &shard_compose::default_value(bit)) * 255.0 + 0.5).clamp(0.0, 255.0) as u8
+    };
     // a project blending in ACEScg caches its colour in ACEScg (sRGB-encoded): brought to sRGB like the export
     let aces = crate::bitmaps::ProjectBitmaps::open(&proj.path, 1024).is_some_and(|b| b.aces_working());
-    let colour = |img: &shard_formats::texcache::CacheImage, i: usize| -> [u8; 4] {
+    let colour = |img: &shard_formats::texcache::CacheImage, i: usize, bit: u32| -> [u8; 4] {
         if !aces {
-            return [byte(img, i, 0), byte(img, i, 1), byte(img, i, 2), 255];
+            return [byte(img, i, 0, bit), byte(img, i, 1, bit), byte(img, i, 2, bit), 255];
         }
-        let l = [0, 1, 2].map(|k| shard_compose::srgb_to_linear(img.get(i, k).clamp(0.0, 1.0)));
+        let bg = shard_compose::default_value(bit);
+        let l = [0, 1, 2].map(|k| shard_compose::srgb_to_linear(img.get_over(i, k, &bg).clamp(0.0, 1.0)));
         let m = &shard_compose::ACESCG_TO_SRGB;
         let q = |r: &[f32; 3]| (shard_compose::linear_to_srgb((r[0] * l[0] + r[1] * l[1] + r[2] * l[2]).clamp(0.0, 1.0)) * 255.0 + 0.5) as u8;
         [q(&m[0]), q(&m[1]), q(&m[2]), 255]
     };
     if let Some(b) = c.texture_cache(uid, 0) {
-        t.images.push(to_rgba(&b, &|i| colour(&b, i)));
+        t.images.push(to_rgba(&b, &|i| colour(&b, i, 0)));
         t.base = Some(t.images.len() - 1);
     }
     let rough = c.texture_cache(uid, 7);
     let metal = c.texture_cache(uid, 13);
     if let Some(img) = rough.as_ref().or(metal.as_ref()) {
         let orm = to_rgba(img, &|i| {
-            [255, rough.as_ref().map_or(0, |r| byte(r, i, 0)), metal.as_ref().map_or(0, |m| byte(m, i, 0)), 255]
+            [255, rough.as_ref().map_or(0, |r| byte(r, i, 0, 7)), metal.as_ref().map_or(0, |m| byte(m, i, 0, 13)), 255]
         });
         t.images.push(orm);
         let k = t.images.len() - 1;
@@ -168,11 +172,11 @@ fn cache_truth(proj: &Project, set: usize, res: u32) -> Option<SetTruth> {
         t.metal = metal.is_some().then_some((k, 2));
     }
     if let Some(e) = c.texture_cache(uid, 4) {
-        t.images.push(to_rgba(&e, &|i| colour(&e, i)));
+        t.images.push(to_rgba(&e, &|i| colour(&e, i, 4)));
         t.emissive = Some(t.images.len() - 1);
     }
     if let Some(h) = c.texture_cache(uid, 1) {
-        t.height = Some(h.to_f32(1, res.min(h.width)));
+        t.height = Some(h.to_f32_over(1, res.min(h.width), &shard_compose::default_value(1)));
     }
     Some(t)
 }

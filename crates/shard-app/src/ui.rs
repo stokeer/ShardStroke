@@ -19,8 +19,156 @@ use crate::widgets as w;
 mod quick;
 mod graph;
 mod start;
+mod bake;
+mod new_project;
+mod setup;
 
 /// A mask open for painting.
+/// A stroke being painted on a paint layer: recorded like a mask stroke and stored in the layer at mouse up.
+struct LayerStroke {
+    set: usize,
+    path: Vec<usize>,
+    keys: Vec<(f32, f32, f32, f32, f32)>,
+    started: std::time::Instant,
+    diameter: f32,
+    camera: (glam::Vec3, glam::Vec3),
+}
+
+/// Does the layer hold painted content (its content ends with a paint or eraser action)?
+fn is_paint_layer(l: &Layer) -> bool {
+    l.kind == LayerKind::Layer && matches!(l.content.last().map(|e| &e.kind), Some(EffectKind::Paint(_) | EffectKind::Eraser(_)))
+}
+
+/// The recorded keys of a stroke as stored in the document: view positions (0..1) and the camera.
+fn recorded_stroke(keys: &[(f32, f32, f32, f32, f32)], camera: (glam::Vec3, glam::Vec3), aspect_est: f32) -> shard_model::Stroke {
+    let (eye, target) = camera;
+    let v = glam::Mat4::look_at_rh(eye, target, glam::Vec3::Y);
+    let p = glam::Mat4::perspective_rh(45f32.to_radians(), 1.0, 0.05, 100.0);
+    shard_model::Stroke {
+        keys: keys
+            .iter()
+            .map(|(x, y, asp, t, _)| shard_model::StrokeKey { pos: [(x * asp + aspect_est) * 0.5, (y + 1.0) * 0.5], time: *t, kind: 0 })
+            .collect(),
+        view: v.to_cols_array(),
+        projection: p.to_cols_array(),
+        seed: 1,
+        view_type: 1,
+        lazy_distance: 0.0,
+        pressure: if keys.iter().all(|k| k.4 >= 1.0) { Vec::new() } else { keys.iter().map(|k| k.4).collect() },
+        duplicate_count: 0,
+        duplicate_matrix: None,
+    }
+}
+
+/// The stamp settings of a recorded stroke.
+fn recorded_brush(diameter: f32, brush: &crate::paint::Brush) -> shard_model::Brush {
+    let shape = brush.alpha_procedural().unwrap_or_else(|| {
+        let mut shape = shard_model::Procedural::default();
+        shape.resource = Some("/shape_v2/shape_v2".to_string());
+        shape.tweaks.insert("hardness".into(), shard_model::Tweak::Float(brush.hardness));
+        shape
+    });
+    shard_model::Brush {
+        class: "DataBrushStamp".into(),
+        size: diameter,
+        size_space: 1,
+        flow: brush.flow,
+        spacing: (brush.spacing / 100.0).max(0.02),
+        // backface culling at 90 degrees (the brush default; a fraction of 180): 0 would keep only surfaces facing
+        // the camera exactly, and the replay painted nothing
+        culling_enabled: true,
+        culling_angle: 0.5,
+        rotation: brush.angle.to_radians(),
+        rotation_jitter: brush.angle_jitter.to_radians(),
+        follow_path: brush.follow_path,
+        size_jitter: brush.size_jitter,
+        flow_jitter: brush.flow_jitter,
+        position_jitter: brush.position_jitter,
+        pressure_size: brush.pressure_size,
+        pressure_size_min: brush.size_min,
+        pressure_flow: brush.pressure_flow,
+        pressure_flow_min: brush.flow_min,
+        shape: Some(shape),
+        ..Default::default()
+    }
+}
+
+/// What the brush material writes on a paint layer, one uniform value per channel.
+fn brush_values(brush: &crate::paint::Brush) -> Vec<Source> {
+    let one = |bit: u32, c: [f32; 3]| Source::Uniform { channels: ChannelSet(1u128 << bit), color: Some(c), opacity: 1.0 };
+    let mut out = Vec::new();
+    if brush.color_on {
+        out.push(one(0, brush.color.map(shard_compose::srgb_to_linear)));
+    }
+    for (bit, v) in [(1, brush.height), (7, brush.roughness), (13, brush.metallic)] {
+        if let Some(v) = v {
+            out.push(one(bit, [v; 3]));
+        }
+    }
+    out
+}
+
+/// Segments of the 0.5 contour of a square alpha (`side` x `side`, row 0 on top) traced on a `grid` x `grid`
+/// lattice (marching squares), in the unit stamp: -1..1, y up.
+fn alpha_outline(img: &[f32], side: u32, grid: usize) -> Vec<[(f32, f32); 2]> {
+    let at = |gx: usize, gy: usize| {
+        let x = ((gx as f32 / grid as f32) * side as f32).min(side as f32 - 1.0) as usize;
+        let y = ((gy as f32 / grid as f32) * side as f32).min(side as f32 - 1.0) as usize;
+        img[y * side as usize + x] - 0.5
+    };
+    let unit = |gx: f32, gy: f32| (gx / grid as f32 * 2.0 - 1.0, 1.0 - gy / grid as f32 * 2.0);
+    let mut out = Vec::new();
+    for gy in 0..grid {
+        for gx in 0..grid {
+            let c = [(gx, gy), (gx + 1, gy), (gx + 1, gy + 1), (gx, gy + 1)];
+            let v = c.map(|(x, y)| at(x, y));
+            let mut pts = Vec::with_capacity(4);
+            for e in 0..4 {
+                let (a, b) = (e, (e + 1) % 4);
+                if (v[a] < 0.0) != (v[b] < 0.0) {
+                    let t = v[a] / (v[a] - v[b]);
+                    let (x, y) = (c[a].0 as f32 + (c[b].0 as f32 - c[a].0 as f32) * t, c[a].1 as f32 + (c[b].1 as f32 - c[a].1 as f32) * t);
+                    pts.push(unit(x, y));
+                }
+            }
+            for pair in pts.chunks_exact(2) {
+                out.push([pair[0], pair[1]]);
+            }
+        }
+    }
+    out
+}
+
+fn pen_toggle(ui: &mut egui::Ui, label: &str, on: &mut bool) {
+    ui.horizontal(|ui| {
+        ui.label(label);
+        if ui.add_sized([ui.available_width(), 20.0], egui::Button::new(if *on { "On" } else { "Off" }).selected(*on)).clicked() {
+            *on = !*on;
+        }
+    });
+}
+
+fn new_paint_layer(name: &str) -> Layer {
+    let all = ChannelSet(u128::MAX);
+    Layer {
+        uid: shard_model::next_uid(),
+        kind: LayerKind::Layer,
+        name: name.to_string(),
+        visible: true,
+        blend: vec![],
+        content: vec![Effect {
+            uid: shard_model::next_uid(),
+            visible: true,
+            channels: all,
+            label: None,
+            blend: vec![],
+            kind: EffectKind::Paint(shard_model::PaintAction { opacity: 1.0, ..Default::default() }),
+        }],
+        mask: None,
+        children: vec![],
+    }
+}
+
 struct MaskEdit {
     set: usize,
     path: Vec<usize>,
@@ -28,7 +176,7 @@ struct MaskEdit {
     /// Mask image (base) plus the strokes painted now (overlay), in texture space.
     tex: crate::paint::PaintTexture,
     /// Keys of the stroke in progress: `(ndc x, ndc y, viewport aspect, seconds)`.
-    keys: Vec<(f32, f32, f32, f32)>,
+    keys: Vec<(f32, f32, f32, f32, f32)>,
     started: std::time::Instant,
     /// World-space diameter of the brush for the stroke in progress.
     diameter: f32,
@@ -55,6 +203,8 @@ pub struct JobResult {
     masks: Vec<(Vec<usize>, u32, Vec<u8>)>,
     /// Every requested channel as 8 bit for the channel views: `(bit, width, height, components, bytes)`.
     views: Vec<(u32, u32, u32, u8, Vec<u8>)>,
+    /// Constructs left out or approximated by this composition.
+    inexact: usize,
 }
 
 /// Painter's own picture of a texture set, read from the project's texture cache (what Painter composed when the
@@ -78,7 +228,7 @@ pub struct CacheLoad {
 /// set at a time (worker thread: decoding a 4K channel takes ~0.2 s).
 fn load_painter_cache(
     path: PathBuf,
-    mesh: crate::mesh::Mesh,
+    mesh: std::sync::Arc<crate::mesh::Mesh>,
     urls: Vec<String>,
     sets: Vec<(usize, u64, String, u32, u64)>,
     tx: std::sync::mpsc::Sender<CacheLoad>,
@@ -101,7 +251,7 @@ fn load_painter_cache(
         let mut field = |ch: u32, k: usize| -> Option<shard_compose::Image> {
             let img = c.texture_cache(uid, ch)?;
             let side = res.min(img.width);
-            let mut data = img.to_f32(k, side);
+            let mut data = img.to_f32_over(k, side, &shard_compose::default_value(ch));
             if side == res {
                 crate::export::dilate_f32(&mut data, k, &cov, res, res, iters);
             }
@@ -198,6 +348,7 @@ fn load_painter_cache(
         if tx.send(CacheLoad { set, gen, res: base_res, base, rough, metal, normal, emissive }).is_err() {
             return;
         }
+        crate::wake();
     }
 }
 
@@ -296,6 +447,9 @@ pub struct AppState {
     /// Free area the windows leave open over the viewport, in egui points (valid after `draw`): the scene
     /// is centred in it and the brush works in it.
     pub central: Rect,
+    /// Where the strokes are painted from (physical pixels): mouse and pen alike. The brush cursor is drawn there, not
+    /// at egui's pointer, which a pen's touch events and drags leave behind.
+    pub pointer_px: Option<egui::Pos2>,
     /// Post-processing (tone mapping + exposure) of the shaded viewport.
     pub post: crate::renderer::PostFx,
     /// Viewport statistics (frame times, FPS, GPU time, CPU / GPU usage).
@@ -371,6 +525,10 @@ pub struct AppState {
     mask_preview: Option<(usize, Vec<usize>)>,
     /// Layer whose mask content list is expanded in the layers panel.
     mask_open_ui: Option<Vec<usize>>,
+    /// Stroke in progress on a paint layer.
+    layer_stroke: Option<LayerStroke>,
+    /// Sets whose live stroke preview waits for the composition that includes the stroke: `refine_gen` at commit.
+    overlay_clear: std::collections::HashMap<usize, u64>,
     /// Masks evaluated by the last background composition of a set: `(set, layer path) -> (res, values)`.
     mask_cache: std::collections::HashMap<(usize, Vec<usize>), (u32, Vec<u8>)>,
     /// Interactive mask editing (Painter: the mask is a channel you can paint in).
@@ -383,6 +541,10 @@ pub struct AppState {
     running_res: u32,
     /// Sets with a base composition running (at most one job per set; `SHARD_JOBS` jobs at a time).
     running_sets: Vec<usize>,
+    /// Outline of the brush alpha (segments in the unit stamp, -1..1, y up) and the alpha it was traced from.
+    brush_outline: Option<(Option<&'static str>, [f32; 3], Vec<[(f32, f32); 2]>)>,
+    /// Approximated constructs last reported for the active stack: an edit reports them again only when they change.
+    unsupported_noted: Option<(String, usize)>,
     /// Running passes of at most 1024 (the quick ones a full-resolution pass waits for).
     running_res_quick: usize,
     /// The "Open" dialog running on its own thread.
@@ -439,12 +601,19 @@ pub struct AppState {
     assets_hidden_libs: Vec<usize>,
     /// Start screen (popup over the window) open, its fade, and the recent-projects filter.
     start_open: bool,
+    /// The first-launch setup window, its fade, and the layout picked in it (0 default, 1 focused).
+    setup_open: bool,
+    setup_k: f32,
+    setup_layout: u8,
+    /// Style, font or highlight changed: fonts and visuals are applied again on the next frame.
+    theme_dirty: bool,
     /// The patch notes window (opened from the start screen).
     patch_notes_open: bool,
     start_k: f32,
     start_find: String,
     /// Export Textures dialog: open, the texture sets ticked, the result of the last export.
     export_open: bool,
+    bake: bake::BakeState,
     export_sets: Vec<bool>,
     export_result: Option<String>,
     /// Export under way: one texture set is written per frame so the dialog can show its progress.
@@ -499,6 +668,7 @@ pub struct AppState {
     last_view_refresh: std::time::Instant,
     iface_cache: std::collections::HashMap<String, Option<std::sync::Arc<shard_formats::sbsar::Interface>>>,
     /// Bitmap resources of the open project (None for standalone presets).
+    pub new_project: new_project::NewProjectState,
     pub bitmaps: Option<crate::bitmaps::ProjectBitmaps>,
     /// Active texture set: the one painted and whose layer stack is shown.
     selected_set: usize,
@@ -508,9 +678,16 @@ pub struct AppState {
     /// Serialized form of `dock` last written to disk.
     layout_saved: String,
     material_saved: String,
+    bake_saved: String,
+    /// BAKE mode (F8): its own windows and the 3D / UV split viewport.
+    pub baking: bool,
+    dock_bake: dock::Dock,
     /// MATERIAL mode: on, when it was switched (the work area fades in), its windows and its graph.
     material: bool,
     mode_t: f64,
+    /// The 3D viewport is covered (MATERIAL mode's graph is the background): the scene is neither drawn nor uploaded,
+    /// and the texture side starts no pass above 1024 (the quick ones still run) until it is shown again.
+    pub scene_hidden: bool,
     dock_mat: dock::Dock,
     graph: graph::Graph,
     /// The area the windows leave open this frame (the viewport's).
@@ -599,6 +776,7 @@ fn hdri_thumb_worker(
         if tx.send((path, img)).is_err() {
             return;
         }
+        crate::wake();
         ctx.request_repaint();
     }
 }
@@ -785,6 +963,15 @@ impl AppState {
         }
         theme::set_selection_outline(st.config.selection_outline);
         theme::set_animation(st.config.animation);
+        theme::set_style(theme::Style::from_u8(st.config.ui_style));
+        theme::set_font(theme::Font::from_u8(st.config.ui_font));
+        st.theme_dirty = true;
+        // offered once; SHARD_SHOT_SETUP (diagnostic) shows it in a shot
+        st.setup_open = (!st.config.setup_done && std::env::var_os("SHARD_NO_PROMPT").is_none())
+            || std::env::var_os("SHARD_SHOT_SETUP").is_some();
+        if std::env::var_os("SHARD_SHOT_SETUP").is_some() {
+            st.setup_k = 1.0;
+        }
         // SHARD_SHOT_MATERIAL (diagnostic): start in MATERIAL mode
         st.material = std::env::var_os("SHARD_SHOT_MATERIAL").is_some();
         // SHARD_SHOT_START (diagnostic): the start screen open from the first frame
@@ -818,6 +1005,8 @@ impl AppState {
             refine_pending: 0,
             running_res: 0,
             running_sets: Vec::new(),
+            brush_outline: None,
+            unsupported_noted: None,
             running_res_quick: 0,
             open_dialog_rx: None,
             cache_rx: None,
@@ -828,6 +1017,8 @@ impl AppState {
             job_queue: std::collections::VecDeque::new(),
             mask_preview: None,
             mask_open_ui: None,
+            layer_stroke: None,
+            overlay_clear: std::collections::HashMap::new(),
             mask_cache: std::collections::HashMap::new(),
             mask_edit: None,
             refine_done: Vec::new(),
@@ -839,6 +1030,7 @@ impl AppState {
             active_channel: 0,
             status: "Ready".into(),
             central: Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0)),
+            pointer_px: None,
             post: crate::renderer::PostFx::default(),
             stats: crate::stats::Stats::default(),
             log: Vec::new(),
@@ -884,6 +1076,10 @@ impl AppState {
             // SHARD_SETTINGS_TAB=n: start with Settings open on page n (screenshots)
             settings_open: std::env::var_os("SHARD_SETTINGS_TAB").is_some(),
             start_open: false,
+            setup_open: false,
+            setup_k: 0.0,
+            setup_layout: 0,
+            theme_dirty: false,
             patch_notes_open: false,
             load_peak: 0,
             shading_tab: 0,
@@ -895,6 +1091,8 @@ impl AppState {
             start_find: String::new(),
             // SHARD_EXPORT_OPEN=1: start with the Export Textures dialog open (screenshots)
             export_open: std::env::var_os("SHARD_EXPORT_OPEN").is_some(),
+            bake: bake::BakeState::default(),
+            new_project: new_project::NewProjectState::default(),
             export_sets: Vec::new(),
             export_run: None,
             export_result: None,
@@ -938,8 +1136,12 @@ impl AppState {
             dock: dock::load_layout().unwrap_or_else(dock::default_layout),
             layout_saved: String::new(),
             material_saved: String::new(),
+            bake_saved: String::new(),
+            baking: false,
+            dock_bake: dock::load_layout_of(dock::LayoutKind::Bake).map(|mut d| { d.remove(Pane::MeshMapSettings); d.show(Pane::BakeCommonSettings); d }).unwrap_or_else(dock::bake_layout),
             material: false,
             mode_t: -10.0,
+            scene_hidden: false,
             dock_mat: dock::load_material_layout().unwrap_or_else(dock::material_layout),
             graph: graph::Graph::default(),
             free_area: Rect::NOTHING,
@@ -957,6 +1159,18 @@ impl AppState {
     }
 
     /// Keep exactly one stack per texture set of the current mesh.
+    /// After a mesh file replaced the scene: no project behind it any more, one empty stack per texture set.
+    pub(crate) fn mesh_imported(&mut self) {
+        self.forget_jobs();
+        self.mesh_dirty = true;
+        self.project_path = None;
+        self.bitmaps = Some(crate::bitmaps::ProjectBitmaps::detached(1024));
+        self.bake_urls.clear();
+        self.bake.assigned.clear();
+        self.stacks.clear();
+        self.sync_stacks();
+    }
+
     fn sync_stacks(&mut self) {
         let n = self.scene.texs.len();
         while self.stacks.len() < n {
@@ -1010,6 +1224,8 @@ impl AppState {
             "camera": { "yaw": cam.yaw, "pitch": cam.pitch, "dist": cam.dist, "target": [cam.target.x, cam.target.y, cam.target.z] },
             "brush": { "radius": b.radius, "hardness": b.hardness, "flow": b.flow, "opacity": b.opacity, "spacing": b.spacing, "color": b.color },
             "active_set": self.selected_set,
+            "baked_maps": self.baked_json(path),
+            "skew_maps": self.skew_json(path),
         });
         let pf = persist::ProjectFile {
             manifest: persist::Manifest {
@@ -1027,6 +1243,7 @@ impl AppState {
                 .collect(),
             overlays,
             view,
+            graphs: self.graph.docs(),
         };
         pf
     }
@@ -1053,6 +1270,12 @@ impl AppState {
 
     /// Write the autosave when the project was edited since the last save and the interval passed. The
     /// project file is assembled here (a clone of the stacks and overlays) and written on a worker thread.
+    /// How long until the next autosave is due, when one is pending (the window waits for events: it must wake for it).
+    fn autosave_due(&self) -> Option<std::time::Duration> {
+        let secs = self.config.autosave_secs;
+        (secs != 0 && self.edit_rev != self.autosaved_rev).then(|| std::time::Duration::from_secs(secs as u64).saturating_sub(self.last_autosave.elapsed()))
+    }
+
     fn autosave_tick(&mut self) {
         let secs = self.config.autosave_secs;
         if secs == 0 || self.edit_rev == self.autosaved_rev || self.last_autosave.elapsed().as_secs() < secs as u64 {
@@ -1280,13 +1503,7 @@ impl AppState {
                     self.open_document(&bp);
                 } else {
                     match self.scene.load_mesh(&bp) {
-                        Ok(()) => {
-                            self.forget_jobs();
-                            self.mesh_dirty = true;
-                            self.project_path = None;
-                            self.stacks.clear();
-                            self.sync_stacks();
-                        }
+                        Ok(()) => self.mesh_imported(),
                         Err(e) => self.status = format!("Open failed: {e}"),
                     }
                 }
@@ -1315,6 +1532,9 @@ impl AppState {
                 t.set_overlay(o.w, o.h, &o.rgba);
             }
         }
+        self.graph.restore(pf.graphs.clone());
+        self.restore_baked(path, &pf.view["baked_maps"]);
+        self.restore_skew(path, &pf.view["skew_maps"]);
         let f = |v: &serde_json::Value| v.as_f64().map(|x| x as f32);
         let cam = &pf.view["camera"];
         if let (Some(y), Some(p), Some(d)) = (f(&cam["yaw"]), f(&cam["pitch"]), f(&cam["dist"])) {
@@ -1400,6 +1620,7 @@ impl AppState {
             for st in &stacks {
                 self.bake_urls.extend(shard_engine::compose::assignment_records(&st.name, &st.mesh_maps));
             }
+            self.bake.assigned.clear();
             self.normal_sent.clear();
             self.stack_normal.clear();
             self.ao_padded.clear();
@@ -1568,7 +1789,6 @@ impl AppState {
             eprintln!("[recompose] {:.1}s only={only:?} from {}", self.reopen_clock.elapsed().as_secs_f32(), std::panic::Location::caller());
         }
         self.sync_stacks();
-        let mut unsupported_active = 0usize;
         let active = self.active();
         for i in 0..self.stacks.len().min(self.scene.texs.len()) {
             if only.is_some_and(|o| o != i) {
@@ -1582,7 +1802,9 @@ impl AppState {
                 layers: st.layers.clone(),
             };
             let full = shard_compose::compose(&doc, 4, 4, &[0]);
-            let color = if full.unsupported.is_empty() && !st.layers.is_empty() {
+            // one colour for the whole set only when nothing in it varies across the surface: a procedural source
+            // (a material graph) composes without notes yet is not uniform
+            let color = if full.unsupported.is_empty() && !st.layers.is_empty() && !has_procedural_source(&st.layers) {
                 let p = full.channels[&0].pixel(0, 0);
                 Some([p[0], p[1], p[2]])
             } else if st.layers.is_empty() {
@@ -1593,9 +1815,6 @@ impl AppState {
             } else {
                 None // evaluated spatially below
             };
-            if i == active {
-                unsupported_active = full.unsupported.len();
-            }
             // while a mask is open the base colour is not shown: do not compete with the mask preview
             if self.mask_preview.is_some() && !self.force_base {
                 self.defer_base = true;
@@ -1608,6 +1827,7 @@ impl AppState {
             match color {
                 Some(c) => {
                     self.scene.texs[i].set_base_solid(c.map(shard_compose::linear_to_srgb));
+                    self.scene.texs[i].shown = true;
                     // roughness / metallic of a fully supported stack are constants
                     let rm = shard_compose::compose(&doc_for(&self.stacks[i]), 4, 4, &[7, 13]);
                     let (r, m) = (rm.channels[&7].pixel(0, 0)[0], rm.channels[&13].pixel(0, 0)[0]);
@@ -1615,7 +1835,7 @@ impl AppState {
                 }
                 None => {
                     // evaluated on a worker thread; until it arrives keep what is shown (neutral grey first)
-                    if !self.scene.texs[i].has_image_base() {
+                    if !self.scene.texs[i].shown {
                         self.scene.texs[i].set_base_solid([0.4, 0.4, 0.4]);
                     }
                     if self.refine_done.len() <= i {
@@ -1659,13 +1879,7 @@ impl AppState {
             }
             continue;
         }
-        if unsupported_active > 0 {
-            let st = &self.stacks[active];
-            self.status = format!(
-                "{}: {} construct(s) not evaluated exactly; procedurals are approximated",
-                st.name, unsupported_active
-            );
-        }
+
         self.recompose = false;
         if self.mask_reeval {
             self.mask_reeval = false;
@@ -1820,7 +2034,7 @@ impl AppState {
             let Some(i) = self
                 .job_queue
                 .iter()
-                .position(|j| j.3.is_none() && !busy.contains(&j.0) && (j.1 <= 1024 || !quick_pending))
+                .position(|j| j.3.is_none() && !busy.contains(&j.0) && (j.1 <= 1024 || (!quick_pending && !self.scene_hidden)))
             else {
                 break;
             };
@@ -1839,6 +2053,7 @@ impl AppState {
     /// another mesh) come back with a generation no set has any more, so their results are dropped. They still
     /// count as running until they end. (A queued pass for set 1 of one project ran on a one-set project and crashed.)
     fn forget_jobs(&mut self) {
+        self.graph = graph::Graph::default();
         self.job_queue.clear();
         for g in &mut self.refine_gen {
             *g += 1 << 32;
@@ -1862,13 +2077,7 @@ impl AppState {
             }
             return;
         }
-        let Some(path) = self.project_path.clone() else {
-            self.refine_pending = 0;
-            self.running_sets.clear();
-            self.running_res_quick = 0;
-            self.mask_pending = 0;
-            return;
-        };
+        let path = self.project_path.clone();
         let gen = self.refine_gen.get(set).copied().unwrap_or(0);
         let doc = doc_for(&self.stacks[set]);
         let urls = self.bake_urls.clone();
@@ -1877,7 +2086,7 @@ impl AppState {
         let tx = self.refine_tx.clone();
         let aspect = self.stroke_aspect;
         let layer_name = mask_path.as_ref().map(|p| layer_name_at(&self.stacks[set].layers, p));
-        if mask_path.is_none() {
+        if mask_path.is_none() && !self.scene.texs.get(set).is_some_and(|t| t.shown) {
             self.status = format!("Composing '{name}' at {res}x{res} in the background...");
         }
         std::thread::spawn(move || {
@@ -1886,7 +2095,7 @@ impl AppState {
             crate::lower_thread_priority();
             if let (Some(mp), Some(ln)) = (mask_path, layer_name) {
                 let t0 = std::time::Instant::now();
-                let bitmaps = crate::bitmaps::ProjectBitmaps::open(&path, 1024);
+                let bitmaps = crate::bitmaps::ProjectBitmaps::open_or_detached(path.as_deref(), 1024);
                 let t_open = t0.elapsed();
                 let r = mask_job(&doc, bitmaps.as_ref(), &urls, &name, &mesh, set, &mp, res, aspect);
                 if std::env::var_os("SHARD_TRACE").is_some() {
@@ -1899,11 +2108,12 @@ impl AppState {
                     }
                     None => (Vec::new(), Some((ln, vec!["mask not found".to_string()], false))),
                 };
-                let _ = tx.send(JobResult { set, gen, res, channels, info, masks: Vec::new(), views: Vec::new() });
+                let _ = tx.send(JobResult { set, gen, res, channels, info, masks: Vec::new(), views: Vec::new(), inexact: 0 });
+                crate::wake();
                 return;
             }
             let t0 = std::time::Instant::now();
-            let bitmaps = crate::bitmaps::ProjectBitmaps::open(&path, res.clamp(1024, 4096));
+            let bitmaps = crate::bitmaps::ProjectBitmaps::open_or_detached(path.as_deref(), res.clamp(1024, 4096));
             let (c, masks) = compose_job_masks(&doc, bitmaps.as_ref(), &urls, &name, &mesh, set, &bits, res, aspect);
             if std::env::var_os("SHARD_TRACE").is_some() {
                 eprintln!("[job] '{name}' {res}x{res} bits={bits:?}: {:.1}s", t0.elapsed().as_secs_f32());
@@ -1962,7 +2172,9 @@ impl AppState {
                     img.data.par_chunks_mut(8192).for_each(|c| c.iter_mut().for_each(|v| *v = shard_compose::linear_to_srgb(*v)));
                 }
             }
-            let _ = tx.send(JobResult { set, gen, res, channels, info: None, masks, views });
+            let inexact = c.unsupported.len() + c.approximated.len();
+            let _ = tx.send(JobResult { set, gen, res, channels, info: None, masks, views, inexact });
+            crate::wake();
         });
     }
 
@@ -2068,11 +2280,14 @@ impl AppState {
 
     /// Mouse down in the viewport (paint target = the open mask, else the texture set).
     pub fn paint_begin(&mut self, aspect: f32, vp: (f32, f32), ndc: glam::Vec2) -> Option<glam::Vec2> {
-        self.quick_note_stroke();
-        if self.mask_edit.is_none() {
-            self.begin_stroke();
-            return self.scene.paint_stroke(aspect, vp, ndc, None);
+        if self.baking {
+            return self.skew_stroke(aspect, vp, ndc, None);
         }
+        if !self.can_paint() {
+            self.status = "Select a paint layer or open a mask to paint".into();
+            return None;
+        }
+        self.quick_note_stroke();
         let (cam, brush) = (&self.scene.cam, &self.scene.brush);
         let (o, d) = cam.ray(aspect, ndc);
         let diameter = match self.scene.hit(o, d) {
@@ -2084,6 +2299,21 @@ impl AppState {
             None => 0.02,
         };
         let eye_target = (cam.eye(), cam.target);
+        if self.mask_edit.is_none() {
+            let set = self.active();
+            self.layer_stroke = self.stacks[set]
+                .selected
+                .clone()
+                .filter(|p| shard_model::edit::layer_at(&self.stacks[set].layers, p).is_some_and(is_paint_layer))
+                .map(|path| LayerStroke { set, path, keys: Vec::new(), started: std::time::Instant::now(), diameter, camera: eye_target });
+            let (layer, b, tool) = (self.layer_stroke.is_some(), &self.scene.brush, self.scene.tool);
+            self.scene.live_color = !layer || b.color_on || tool == Tool::Eraser;
+            self.scene.live_aux = layer && tool == Tool::Paint && (b.roughness.is_some() || b.metallic.is_some());
+            self.scene.live_height = layer && tool == Tool::Paint && b.height.is_some();
+            self.begin_stroke();
+            return self.paint_move(aspect, vp, ndc, None);
+        }
+        (self.scene.live_color, self.scene.live_aux, self.scene.live_height) = (true, false, false);
         let me = self.mask_edit.as_mut().unwrap();
         me.keys.clear();
         me.started = std::time::Instant::now();
@@ -2100,7 +2330,13 @@ impl AppState {
         ndc: glam::Vec2,
         prev: Option<glam::Vec2>,
     ) -> Option<glam::Vec2> {
+        if self.baking {
+            return self.skew_stroke(aspect, vp, ndc, prev);
+        }
         let Some(me) = self.mask_edit.as_mut() else {
+            let Some(ls) = self.layer_stroke.as_mut() else { return None };
+            let c = self.scene.cam.center;
+            ls.keys.push((ndc.x - c.x, ndc.y - c.y, aspect, ls.started.elapsed().as_secs_f32(), self.scene.pressure));
             return self.scene.paint_stroke(aspect, vp, ndc, prev);
         };
         let set = me.set;
@@ -2111,7 +2347,7 @@ impl AppState {
             std::mem::swap(&mut self.scene.texs[set], &mut me.tex);
             // recorded against a plain projection: remove the shift that centres the scene in the free area
             let c = self.scene.cam.center;
-            me.keys.push((ndc.x - c.x, ndc.y - c.y, aspect, me.started.elapsed().as_secs_f32()));
+            me.keys.push((ndc.x - c.x, ndc.y - c.y, aspect, me.started.elapsed().as_secs_f32(), self.scene.pressure));
             me.dirty = true;
             let upload = me.last_upload.elapsed().as_millis() > 40;
             if upload {
@@ -2122,9 +2358,60 @@ impl AppState {
         None
     }
 
+    /// Mouse up on a paint layer: the stroke joins the layer's last action when the brush is the same (one action
+    /// per brush and material, like the reference's stacks), else a new action; the live preview stays until the
+    /// composition with the stroke arrives.
+    fn finish_layer_stroke(&mut self, ls: LayerStroke) {
+        use shard_model::PaintAction;
+        if ls.keys.is_empty() {
+            return;
+        }
+        let stroke = recorded_stroke(&ls.keys, ls.camera, self.stroke_aspect);
+        let brush = self.scene.brush;
+        let mbrush = recorded_brush(ls.diameter, &brush);
+        let eraser = self.scene.tool == Tool::Eraser;
+        let color = if eraser { Vec::new() } else { brush_values(&brush) };
+        let gen = self.refine_gen.get(ls.set).copied().unwrap_or(0);
+        let Some(l) = shard_model::edit::layer_at_mut(&mut self.stacks[ls.set].layers, &ls.path) else { return };
+        let same = |a: &PaintAction| a.brush == mbrush && a.color == color && a.opacity == brush.opacity;
+        let joined = match l.content.last_mut().map(|e| &mut e.kind) {
+            Some(EffectKind::Paint(a)) if !eraser && (a.strokes.is_empty() || same(a)) => {
+                if a.strokes.is_empty() {
+                    a.brush = mbrush.clone();
+                    a.color = color.clone();
+                    a.opacity = brush.opacity;
+                }
+                let mut v = a.strokes.to_vec();
+                v.push(stroke.clone());
+                a.strokes = v.into();
+                true
+            }
+            Some(EffectKind::Eraser(a)) if eraser && same(a) => {
+                let mut v = a.strokes.to_vec();
+                v.push(stroke.clone());
+                a.strokes = v.into();
+                true
+            }
+            _ => false,
+        };
+        if !joined {
+            let action = PaintAction { brush: mbrush, opacity: brush.opacity, color, strokes: vec![stroke].into(), ..Default::default() };
+            l.content.push(Effect {
+                uid: shard_model::next_uid(),
+                visible: true,
+                channels: ChannelSet(u128::MAX),
+                label: None,
+                blend: vec![],
+                kind: if eraser { EffectKind::Eraser(action) } else { EffectKind::Paint(action) },
+            });
+        }
+        self.overlay_clear.insert(ls.set, gen);
+        self.mark_recompose();
+    }
+
     /// Mouse up: keep the stroke as a paint effect of the layer's mask and recompose.
     fn finish_mask_stroke(&mut self) {
-        use shard_model::{Brush as MBrush, ChannelSet, PaintAction, Source, Stroke, StrokeKey};
+        use shard_model::{ChannelSet, PaintAction, Source};
         let (aspect_est, brush, tool) = (self.stroke_aspect, self.scene.brush, self.scene.tool);
         let Some(me) = self.mask_edit.as_mut() else { return };
         if me.dirty {
@@ -2133,41 +2420,10 @@ impl AppState {
         if me.keys.is_empty() {
             return;
         }
-        let (eye, target) = me.camera;
-        let v = glam::Mat4::look_at_rh(eye, target, glam::Vec3::Y);
-        let p = glam::Mat4::perspective_rh(45f32.to_radians(), 1.0, 0.05, 100.0);
-        let keys: Vec<StrokeKey> = me
-            .keys
-            .iter()
-            .map(|(x, y, asp, t)| StrokeKey { pos: [(x * asp + aspect_est) * 0.5, (y + 1.0) * 0.5], time: *t, kind: 0 })
-            .collect();
-        let stroke = Stroke {
-            keys,
-            view: v.to_cols_array(),
-            projection: p.to_cols_array(),
-            seed: 1,
-            view_type: 1,
-            lazy_distance: 0.0,
-            pressure: Vec::new(),
-            duplicate_count: 0,
-            duplicate_matrix: None,
-        };
+        let stroke = recorded_stroke(&me.keys, me.camera, aspect_est);
         let value = (0.299 * brush.color[0] + 0.587 * brush.color[1] + 0.114 * brush.color[2]).clamp(0.0, 1.0);
-        let mut shape = shard_model::Procedural::default();
-        shape.resource = Some("/shape_v2/shape_v2".to_string());
-        shape.tweaks.insert("hardness".into(), shard_model::Tweak::Float(brush.hardness));
         let action = PaintAction {
-            brush: MBrush {
-                class: "DataBrushStamp".into(),
-                size: me.diameter,
-                size_space: 1,
-                flow: brush.flow,
-                spacing: (brush.spacing / 100.0).max(0.02),
-                culling_enabled: true,
-                culling_angle: 0.0,
-                shape: Some(shape),
-                ..Default::default()
-            },
+            brush: recorded_brush(me.diameter, &brush),
             opacity: brush.opacity,
             color: vec![Source::Uniform { channels: ChannelSet(0), color: Some([value; 3]), opacity: 1.0 }],
             strokes: vec![stroke].into(),
@@ -2388,29 +2644,15 @@ impl AppState {
         self.thumb_busy = true;
         std::thread::spawn(move || {
             crate::lower_thread_priority();
-            let bitmaps = path.as_ref().and_then(|p| crate::bitmaps::ProjectBitmaps::open(p, 1024));
+            let bitmaps = crate::bitmaps::ProjectBitmaps::open_or_detached(path.as_deref(), 1024);
             let t0 = std::time::Instant::now();
             let items = shard_engine::compose::thumbs_job(&doc, bitmaps.as_ref(), &urls, &name, &mesh, set, bit, 128, aspect, exact);
             if std::env::var_os("SHARD_TRACE").is_some() {
                 eprintln!("[thumbs] '{name}' bit {bit} exact={exact}: {} pictures in {:.1}s", items.len(), t0.elapsed().as_secs_f32());
             }
             let _ = tx.send(ThumbResult { sig, items });
+            crate::wake();
         });
-    }
-
-    /// How many texture sets have a composition queued or running, refinements included (mask previews do not
-    /// count): what the status bar's progress follows.
-    pub fn composing_sets(&self) -> u32 {
-        let mut m = 0u32;
-        for &s in &self.running_sets {
-            m |= 1u32.checked_shl(s as u32).unwrap_or(0);
-        }
-        for (s, _, _, mask) in &self.job_queue {
-            if mask.is_none() {
-                m |= 1u32.checked_shl(*s as u32).unwrap_or(0);
-            }
-        }
-        m.count_ones()
     }
 
     /// Bits of the texture sets whose base composition is queued or running (the viewport stripes them).
@@ -2431,25 +2673,12 @@ impl AppState {
         if std::env::var_os("SHARD_NO_LOADING_STRIPES").is_some() {
             return 0;
         }
+        // a set that already shows a composition is only being updated or refined: not loading
+        let fresh = |s: usize| !self.scene.texs.get(s).is_some_and(|t| t.shown);
         let mut m = 0u32;
-        for &s in &self.running_sets {
-            m |= 1u32.checked_shl(s as u32).unwrap_or(0);
-        }
-        // a set with a picture already on screen is only being refined (the full-resolution pass): not loading
-        for (s, r, _, mask) in &self.job_queue {
-            let refining = *r > 1024 && self.scene.texs.get(*s).is_some_and(|t| t.has_image_base());
-            if mask.is_none() && !refining {
-                m |= 1u32.checked_shl(*s as u32).unwrap_or(0);
-            }
-        }
-        if self.running_res_quick == 0 {
-            // only full-resolution passes run: the sets that already show a picture are refining
-            for &s in &self.running_sets {
-                if self.scene.texs.get(s).is_some_and(|t| t.has_image_base())
-                    && !self.job_queue.iter().any(|(q, r, _, mp)| *q == s && *r <= 1024 && mp.is_none())
-                {
-                    m &= !1u32.checked_shl(s as u32).unwrap_or(0);
-                }
+        for &s in self.running_sets.iter().chain(self.job_queue.iter().filter(|j| j.3.is_none()).map(|j| &j.0)) {
+            if fresh(s) {
+                m |= 1u32.checked_shl(s as u32).unwrap_or(0);
             }
         }
         // a set showing Painter's own picture is not loading (its passes only feed the thumbnails and masks)
@@ -2461,7 +2690,7 @@ impl AppState {
 
     /// The pictures of the layers panel match the current stack (diagnostics and `--shot` wait for this).
     pub fn thumbs_settled(&self) -> bool {
-        if self.thumb_busy {
+        if self.thumb_busy || (self.material && !self.graph.settled()) {
             return false;
         }
         // HDRI previews asked for by the shading menu and not in yet
@@ -2482,10 +2711,10 @@ impl AppState {
     /// (a big Downloads folder stayed on "Working on it..." with the dialog run inside a frame).
     /// File > Import mesh (and the start screen's 3D texturing card): pick an OBJ and load it.
     fn import_mesh_dialog(&mut self) {
-        if let Some(p) = rfd::FileDialog::new().add_filter("OBJ", &["obj"]).pick_file() {
+        if let Some(p) = rfd::FileDialog::new().add_filter("Mesh", &shard_engine::mesh_import::EXTENSIONS).pick_file() {
             self.status = match self.scene.load_mesh(&p) {
                 Ok(()) => {
-                    self.mesh_dirty = true;
+                    self.mesh_imported();
                     self.config.note_recent(&p);
                     self.config.save();
                     format!("Loaded mesh {}", p.display())
@@ -2505,6 +2734,7 @@ impl AppState {
                 .add_filter("Painter and ShardStroke projects", &["shard", "pigma", "spp", "spsm", "spmsk", "sppr", "spt"])
                 .pick_file();
             let _ = tx.send(picked);
+            crate::wake();
         });
         self.open_dialog_rx = Some(rx);
     }
@@ -2541,9 +2771,11 @@ impl AppState {
             if self.refine_gen.get(l.set).copied().unwrap_or(0) != l.gen || l.set >= self.scene.texs.len() {
                 continue; // edited meanwhile: our composition is the truth now
             }
-            if let Some(rgb) = &l.base {
-                self.scene.texs[l.set].set_base_rgb8(l.res, l.res, rgb.clone());
-            }
+            // a cache without the base colour (a test munition keeps only Height / Normal / AO there) is not the
+            // picture of the set: our composition shows it whole
+            let Some(rgb) = &l.base else { continue };
+            self.scene.texs[l.set].set_base_rgb8(l.res, l.res, rgb.clone());
+            self.scene.texs[l.set].shown = true;
             if let (Some(r), Some(m)) = (&l.rough, &l.metal) {
                 self.push_aux(l.set, &AuxSource::Maps(r.clone(), m.clone()));
             }
@@ -2556,7 +2788,7 @@ impl AppState {
                 let side = ((n.len() / 4) as f32).sqrt() as u32;
                 self.normal_sent.insert(l.set);
                 self.stack_normal.insert(l.set);
-                self.render_cmds.push(RenderCmd::SetNormal(l.set, side, side, n.clone()));
+                self.send_normal(l.set, side, side, n.clone());
             }
             self.cache_shown.insert(l.set, l.gen);
             // The passes queued for the picture are not needed while Painter's is shown: the set's own resolution
@@ -2607,11 +2839,13 @@ impl AppState {
                             }
                         }
                     }
-                    self.status = if reliable {
-                        format!("Mask of '{name}'")
-                    } else {
-                        format!("Mask of '{name}' (not exact: {})", notes.join("; "))
-                    };
+                    if self.status.starts_with("Evaluating mask") {
+                        self.status = if reliable {
+                            format!("Mask of '{name}'")
+                        } else {
+                            format!("Mask of '{name}' (not exact: {})", notes.join("; "))
+                        };
+                    }
                 }
                 continue;
             }
@@ -2642,6 +2876,10 @@ impl AppState {
             self.cache_shown.remove(&r.set);
             let mut maps: (Option<shard_compose::Image>, Option<shard_compose::Image>) = (None, None);
             let mut stack_normal: Option<shard_compose::Image> = None;
+            // a result without the latest stroke (or arriving during one) would wipe the relief / roughness the
+            // stroke shows live: the result that includes it follows
+            let behind_live = self.layer_stroke.as_ref().is_some_and(|l| l.set == r.set)
+                || self.overlay_clear.get(&r.set).is_some_and(|g| r.gen <= *g);
             for (bit, img) in r.channels {
                 // jobs of one edit finish out of order (a 2048 refine overtakes the 1024 pass): never
                 // replace a better image of the same edit with a coarser one
@@ -2655,6 +2893,11 @@ impl AppState {
                         if let Some(t) = self.scene.texs.get_mut(r.set) {
                             // already sRGB-encoded by the worker
                             t.set_base_image(img.w, img.h, img.n, &img.data);
+                            t.shown = true;
+                            if self.overlay_clear.get(&r.set).is_some_and(|g| r.gen > *g) {
+                                self.overlay_clear.remove(&r.set);
+                                t.clear_paint();
+                            }
                         }
                     }
                     4 => {
@@ -2668,10 +2911,15 @@ impl AppState {
                     7 => maps.0 = Some(img),
                     13 => maps.1 = Some(img),
                     3000 => stack_normal = Some(img),
+                    1 if !behind_live => {
+                        if let Some(t) = self.scene.texs.get_mut(r.set) {
+                            t.keep_height(img.w, img.h, img.data.iter().step_by(img.n).copied().collect());
+                        }
+                    }
                     _ => {}
                 }
             }
-            if let Some(n) = stack_normal {
+            if let Some(n) = stack_normal.filter(|_| !behind_live) {
                 // baked normal combined with the stack's Height / Normal channels
                 let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
                 let mut rgba = Vec::with_capacity((n.w * n.h * 4) as usize);
@@ -2680,9 +2928,9 @@ impl AppState {
                 }
                 self.normal_sent.insert(r.set);
                 self.stack_normal.insert(r.set);
-                self.render_cmds.push(RenderCmd::SetNormal(r.set, n.w, n.h, rgba));
+                self.send_normal(r.set, n.w, n.h, rgba);
             }
-            if let (Some(rough), Some(metal)) = maps {
+            if let (Some(rough), Some(metal), false) = (maps.0, maps.1, behind_live) {
                 self.push_aux(r.set, &AuxSource::Maps(rough, metal));
             }
             if self.refine_done.len() <= r.set {
@@ -2692,7 +2940,16 @@ impl AppState {
             if r.res >= want || want <= 1024 {
                 self.refine_done[r.set] = true;
             }
-            self.status = format!("Composed {}x{}", r.res, r.res);
+            if self.status.starts_with("Composing") {
+                self.status = format!("Composed {}x{}", r.res, r.res);
+            }
+            if r.set == self.active() {
+                let noted = (self.stacks[r.set].name.clone(), r.inexact);
+                if r.inexact > 0 && self.unsupported_noted.as_ref() != Some(&noted) {
+                    self.status = format!("{}: {} construct(s) not evaluated exactly; procedurals are approximated", noted.0, r.inexact);
+                }
+                self.unsupported_noted = Some(noted);
+            }
             if r.res >= 1024 && r.res < want && r.set == self.active() {
                 self.request_refine(r.set);
             }
@@ -2878,7 +3135,7 @@ impl AppState {
                 }
                 nrm.chunks_exact_mut(4).for_each(|p| p[3] = 255);
                 self.normal_sent.insert(i);
-                self.render_cmds.push(RenderCmd::SetNormal(i, nw, nh, nrm));
+                self.send_normal(i, nw, nh, nrm);
             }
             done += 1;
         }
@@ -2916,6 +3173,67 @@ impl AppState {
         let padded = std::sync::Arc::new(shard_compose::Image { w: src.w, h: src.h, n: src.n, data });
         self.ao_padded.insert(set, padded.clone());
         Some(padded)
+    }
+
+    /// Painting happens only on a paint layer (selected) or on an open mask; anywhere else the brush does nothing.
+    pub fn can_paint(&self) -> bool {
+        if self.mask_edit.is_some() {
+            return true;
+        }
+        let st = &self.stacks[self.active()];
+        st.selected.as_ref().is_some_and(|p| shard_model::edit::layer_at(&st.layers, p).is_some_and(is_paint_layer))
+    }
+
+    /// The brush under the pointer over the viewport: its real size, and with an alpha the outline of the alpha (half
+    /// its strength) turned by the brush angle.
+    fn brush_cursor(&mut self, ctx: &egui::Context) {
+        let ppp = ctx.pixels_per_point();
+        let Some(p) = self.pointer_px.map(|q| egui::pos2(q.x / ppp, q.y / ppp)).or_else(|| ctx.input(|i| i.pointer.hover_pos())) else { return };
+        if !self.central.contains(p)
+            || ctx.memory(|m| m.any_popup_open())
+            || ctx.layer_id_at(p).is_some_and(|l| l.order != egui::Order::Background)
+        {
+            return;
+        }
+        let b = self.scene.brush;
+        let r = b.radius / ctx.pixels_per_point();
+        let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("brush_cursor")));
+        if !self.can_paint() {
+            return;
+        }
+        let strokes = [Stroke::new(2.5, Color32::from_black_alpha(110)), Stroke::new(1.0, Color32::from_white_alpha(220))];
+        // the system pointer is drawn by the hardware ahead of the picture: over the viewport only the outline
+        // shows, so the brush and the stroke never part
+        ctx.set_cursor_icon(egui::CursorIcon::None);
+        if b.alpha.is_none() {
+            for s in strokes {
+                painter.circle_stroke(p, r, s);
+            }
+            return;
+        }
+        if !self.brush_outline.as_ref().is_some_and(|(a, q, _)| *a == b.alpha && *q == b.alpha_params) {
+            let segs = crate::scene::preview_alpha_image(&b).map(|(img, n)| alpha_outline(&img, n, 48)).unwrap_or_default();
+            self.brush_outline = Some((b.alpha, b.alpha_params, segs));
+        }
+        let Some((_, _, segs)) = &self.brush_outline else { return };
+        let (sa, ca) = b.angle.to_radians().sin_cos();
+        let at = |(u, v): (f32, f32)| {
+            let (x, y) = (u * ca - v * sa, u * sa + v * ca);
+            p + vec2(x * r, -y * r)
+        };
+        for s in strokes {
+            for seg in segs {
+                painter.line_segment([at(seg[0]), at(seg[1])], s);
+            }
+        }
+    }
+
+    /// Show a normal map on set `i` (and keep it, so a stroke can paint relief over it live).
+    fn send_normal(&mut self, i: usize, w: u32, h: u32, rgba: Vec<u8>) {
+        if let Some(t) = self.scene.texs.get_mut(i) {
+            t.keep_normal(w, h, &rgba);
+        }
+        self.render_cmds.push(RenderCmd::SetNormal(i, w, h, rgba));
     }
 
     /// Auxiliary shading map of a set: R = baked ambient occlusion, G = roughness, B = metallic.
@@ -2980,6 +3298,9 @@ impl AppState {
                 }
             });
         }
+        if let Some(t) = self.scene.texs.get_mut(i) {
+            t.keep_aux(nn, nn, &data);
+        }
         self.render_cmds.push(RenderCmd::SetAux(i, nn, nn, data));
         if self.normal_sent.insert(i) {
             // the baked normal map never changes: decode it once, at the texture size (up to 2048),
@@ -3009,7 +3330,7 @@ impl AppState {
                 for p in n.data.chunks_exact(n.n) {
                     rgba.extend_from_slice(&[q(p[0]), q(p[1.min(n.n - 1)]), q(p[2.min(n.n - 1)]), 255]);
                 }
-                self.render_cmds.push(RenderCmd::SetNormal(i, n.w, n.h, rgba));
+                self.send_normal(i, n.w, n.h, rgba);
             }
         }
     }
@@ -3037,9 +3358,17 @@ impl AppState {
 
     /// Mouse up: store the stroke's original tiles in the undo history.
     pub fn end_stroke(&mut self) {
+        if self.baking {
+            return;
+        }
         self.quick_note_brush();
         if self.mask_edit.is_some() {
             self.finish_mask_stroke();
+            return;
+        }
+        if let Some(ls) = self.layer_stroke.take() {
+            let _ = self.scene.end_stroke();
+            self.finish_layer_stroke(ls);
             return;
         }
         if let Some((set, tiles)) = self.scene.end_stroke() {
@@ -3108,6 +3437,11 @@ impl AppState {
                 } else {
                     self.mask_edit = None;
                     self.mask_preview = None;
+                }
+                for s in self.propagate_inheritance() {
+                    if s != set {
+                        self.do_recompose(Some(s));
+                    }
                 }
                 self.do_recompose(Some(set));
                 cur
@@ -3259,6 +3593,10 @@ impl AppState {
     /// index) or above the selected layer, and becomes the selection. The rest of the stack stays.
     fn insert_asset(&mut self, i: usize, at: Option<(Vec<usize>, usize)>) {
         let Some(asset) = self.assets.get(i).cloned() else { return };
+        if asset.path.extension().is_some_and(|x| x.eq_ignore_ascii_case("shardmat")) {
+            self.insert_shelf_material(&asset.path, at);
+            return;
+        }
         let d = match shard_model::import::import_file(&asset.path) {
             Ok(d) => d,
             Err(e) => {
@@ -3297,6 +3635,7 @@ impl AppState {
         let Some(a) = self.assets.get(i).cloned() else { return };
         match a.kind {
             AssetKind::SmartMaterial | AssetKind::SmartMask => self.insert_asset(i, None),
+            AssetKind::Material if a.path.extension().is_some_and(|x| x.eq_ignore_ascii_case("shardmat")) => self.insert_asset(i, None),
             AssetKind::Environment => {
                 if a.path.extension().and_then(|x| x.to_str()).is_some_and(|x| x.eq_ignore_ascii_case("exr")) {
                     self.load_hdri_path(&a.path);
@@ -3477,6 +3816,29 @@ impl AppState {
     }
 
     fn settings_appearance(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        settings_card(ui, "Style", |ui| {
+            settings_row(ui, "Interface", "Pixel: square shapes and ASCII effects. Standard: rounded shapes and plain motion.", |ui| {
+                let (r, _) = ui.allocate_exact_size(vec2(220.0, 26.0), Sense::hover());
+                let cur = (theme::style() == theme::Style::Standard) as usize;
+                if let Some(k) = w::segmented_at(ui, r, &[("Pixel", true, ""), ("Standard", true, "")], cur) {
+                    let s = if k == 1 { theme::Style::Standard } else { theme::Style::Pixel };
+                    theme::set_style(s);
+                    self.config.ui_style = s as u8;
+                    self.theme_dirty = true;
+                    self.config.save();
+                }
+            });
+            settings_divider(ui);
+            settings_row(ui, "Font", "The face of all text.", |ui| {
+                let (r, _) = ui.allocate_exact_size(vec2(240.0, 26.0), Sense::hover());
+                let fonts = [theme::Font::Pixel, theme::Font::Mono, theme::Font::Sans];
+                let cur = fonts.iter().position(|f| *f == theme::font()).unwrap_or(0);
+                if let Some(k) = w::segmented_at(ui, r, &[("Pixel", true, ""), ("Mono", true, ""), ("Sans", true, "")], cur) {
+                    self.set_ui_font(fonts[k]);
+                    self.config.save();
+                }
+            });
+        });
         settings_card(ui, "Highlight color", |ui| {
             let mut chosen: Option<[u8; 3]> = None;
             settings_row(ui, "Accent", "The only colored element of the interface: active tool, selection, sliders, focus.", |ui| {
@@ -3528,6 +3890,28 @@ impl AppState {
                     }
                 },
             );
+        });
+        settings_card(ui, "Automation", |ui| {
+            let desc = "Lets an AI assistant (through the shard-mcp bridge) read and edit the material graph and take pictures of the window, over a local connection with a private key. Takes effect at the next start.";
+            let mut toggled = false;
+            settings_row(ui, "Allow automation (MCP)", desc, |ui| toggled = w::switch(ui, self.config.automation, true).clicked());
+            if toggled {
+                self.config.automation = !self.config.automation;
+                self.config.save();
+            }
+            if crate::control::running() {
+                ui.label(RichText::new("ON: listening on this computer only").size(8.0).color(theme::accent()));
+            }
+        });
+        settings_card(ui, "Material graph", |ui| {
+            settings_row(ui, "Background", "What marks the graph behind the nodes; the spacing follows the zoom.", |ui| {
+                let items = [("Dots", true, ""), ("Lines", true, "")];
+                let (r, _) = ui.allocate_exact_size(vec2(160.0, 26.0), Sense::hover());
+                if let Some(k) = w::segmented_at(ui, r, &items, self.config.graph_grid as usize) {
+                    self.config.graph_grid = k as u8;
+                    self.config.save();
+                }
+            });
         });
         settings_card(ui, "Loading", |ui| {
             // a texture set whose composition is on its way: stripes and an outline in the viewport
@@ -3742,9 +4126,21 @@ impl AppState {
         }
     }
 
+    /// The windows of the mode on screen.
+    fn mode_dock(&mut self) -> &mut dock::Dock {
+        if self.baking {
+            &mut self.dock_bake
+        } else if self.material {
+            &mut self.dock_mat
+        } else {
+            &mut self.dock
+        }
+    }
+
     /// Mode > Rendering (F10): the path-traced render of the viewport, in TEXTURE mode.
     pub fn set_rendering(&mut self) {
         self.material = false;
+        self.baking = false;
         if self.path_trace_supported {
             self.path_trace = true;
         }
@@ -3753,6 +4149,7 @@ impl AppState {
     /// Mode > Painting (F9).
     pub fn set_painting(&mut self) {
         self.material = false;
+        self.baking = false;
     }
 
     /// Painter's "display next/previous channel" (`C`) and "mesh map" (`B`) shortcuts.
@@ -3835,6 +4232,11 @@ impl AppState {
     }
 
     pub fn draw(&mut self, ctx: &egui::Context) {
+        self.control_poll();
+        if self.theme_dirty {
+            self.theme_dirty = false;
+            theme::apply(ctx);
+        }
         // every new status message goes to the Log panel
         if self.status != self.log_last {
             self.log_last = self.status.clone();
@@ -3842,6 +4244,9 @@ impl AppState {
             if self.log.len() > 2000 {
                 self.log.drain(..500);
             }
+        }
+        if let Some(due) = self.autosave_due() {
+            ctx.request_repaint_after(due.max(std::time::Duration::from_millis(500)));
         }
         // the Open dialog runs on its own thread: look for its answer every frame, and keep frames coming meanwhile
         self.poll_open_dialog();
@@ -3894,6 +4299,8 @@ impl AppState {
         self.pump_thumbs(ctx);
         self.settings_window(ctx);
         self.export_window(ctx);
+        self.bake_window(ctx);
+        self.new_project_window(ctx);
         self.recovery_window(ctx);
         self.pump_previews(ctx);
         self.picker_window(ctx);
@@ -3905,7 +4312,7 @@ impl AppState {
         let card = |m: i8, outer: egui::Margin| {
             egui::Frame::new()
                 .fill(theme::card())
-                .corner_radius(theme::RADIUS_CARD)
+                .corner_radius(theme::radius_card())
                 .inner_margin(egui::Margin::same(m))
                 .outer_margin(outer)
         };
@@ -3913,7 +4320,7 @@ impl AppState {
             self.top_bar(ui)
         });
         // real loading progress (no splash): texture sets still composing in the background, as the kit's block bar
-        let loading = self.composing_sets();
+        let loading = self.loading_sets().count_ones();
         if loading == 0 && self.load_peak > 0 && self.status.starts_with("Composing") {
             // the progress ended: the "Composing ..." message would otherwise stay up
             self.status = "Ready".into();
@@ -3989,8 +4396,8 @@ impl AppState {
                 ui.painter().set(
                     slot,
                     egui::Shape::Vec(vec![
-                        egui::Shape::rect_filled(r, 0.0, theme::PANEL),
-                        egui::Shape::rect_stroke(r, 0.0, Stroke::new(1.0, theme::BORDER), egui::StrokeKind::Inside),
+                        egui::Shape::rect_filled(r, theme::radius_card() as f32, theme::PANEL),
+                        egui::Shape::rect_stroke(r, theme::radius_card() as f32, Stroke::new(1.0, theme::BORDER), egui::StrokeKind::Inside),
                     ]),
                 );
             };
@@ -4015,7 +4422,9 @@ impl AppState {
             // the graph is the background of MATERIAL mode, under its windows
             self.graph_canvas(ctx);
         }
-        let mut d = std::mem::replace(if material { &mut self.dock_mat } else { &mut self.dock }, dock::default_layout());
+        // a window can switch modes while the dock is out (EDIT on a procedural layer): it goes back where it came from
+        let taken_from = (self.material, self.baking);
+        let mut d = std::mem::replace(self.mode_dock(), dock::default_layout());
         let props_title = self.props_title;
         let locked = self.config.lock_layout;
         // windows that list things carry their count, drawn dimmer by the dock: "HISTORY [07]"
@@ -4024,7 +4433,7 @@ impl AppState {
             (Pane::History, self.undo_stack.len() + self.redo_stack.len() + 1),
             (Pane::Assets, self.assets.len()),
             (Pane::Log, self.log.len()),
-            (Pane::Nodes, graph::LIB.len()),
+            (Pane::Nodes, graph::library_len()),
         ];
         let title = move |p: Pane| {
             let name = if p == Pane::Properties { props_title.to_string() } else { p.title().to_string() };
@@ -4034,11 +4443,10 @@ impl AppState {
             }
         };
         self.free_area = if self.hide_ui { area } else { d.show_in(ctx, area, locked, &title, &mut |ui, p| self.pane_ui(ui, p)) };
-        if material {
-            self.dock_mat = d;
-        } else {
-            self.dock = d;
-        }
+        let now_in = (self.material, self.baking);
+        (self.material, self.baking) = taken_from;
+        *self.mode_dock() = d;
+        (self.material, self.baking) = now_in;
         if let Some(l) = self.pending_layout.take() {
             self.dock = l;
         }
@@ -4057,6 +4465,10 @@ impl AppState {
             }
         }
         // the free area between the windows: the scene fills the window and is centred in it
+        let full_free = self.free_area;
+        if self.baking && full_free.is_finite() {
+            self.free_area = bake::bake_3d_area(full_free);
+        }
         let screen = ctx.screen_rect();
         self.central = if self.free_area.is_finite() && self.free_area.width() > 8.0 { self.free_area } else { screen };
         let c = self.central.center();
@@ -4066,16 +4478,27 @@ impl AppState {
         );
         if self.material {
             self.graph_overlays(ctx);
+        } else if self.baking {
+            self.bake_viewports(ctx, full_free);
         } else if !self.hide_ui {
             self.viewport_chrome(ctx);
+            self.brush_cursor(ctx);
             self.quick_panel(ctx);
         }
+        self.scene_hidden = self.material && !self.baking;
         self.start_screen(ctx);
+        self.setup_window(ctx);
+        self.material_name_dialog(ctx);
         self.save_layout_when_idle(ctx);
         // a drag over the layer eyes is one undo step: recorded once the button is released
         let eye_drag = w::drag_toggle_active(ctx, "layer_eye");
         if self.recompose {
             let a = self.active();
+            for s in self.propagate_inheritance() {
+                if s != a {
+                    self.do_recompose(Some(s));
+                }
+            }
             if eye_drag {
                 self.eye_drag_pending = true;
             } else {
@@ -4125,8 +4548,9 @@ impl AppState {
             theme::glow(&p, dot, theme::accent(), 0.4 * on, 4);
             p.rect_filled(dot, 0.0, w::mix(Color32::TRANSPARENT, theme::accent(), on));
             p.text(r.center() + vec2(7.0 * on, 0.0), Align2::CENTER_CENTER, label, FontId::proportional(10.0), w::mix(theme::TEXT_DIM, theme::TEXT, on.max(hov)));
-            if resp.clicked() && self.material != mat {
+            if resp.clicked() && (self.material != mat || self.baking) {
                 self.material = mat;
+                self.baking = false;
                 self.mode_t = now;
             }
         }
@@ -4159,7 +4583,10 @@ impl AppState {
         egui::menu::bar(ui, |ui| {
             ui.menu_button("File", |ui| {
                 ui.set_min_width(220.0);
-                ui.add_enabled(false, egui::Button::new("New project...   Ctrl+N"));
+                if ui.button("New project...   Ctrl+N").clicked() {
+                    ui.close_menu();
+                    self.open_new_project();
+                }
                 if ui.button("Open...   Ctrl+O").clicked() {
                     ui.close_menu();
                     self.open_dialog();
@@ -4177,7 +4604,7 @@ impl AppState {
                     self.save_current(true);
                 }
                 ui.separator();
-                if ui.button("Import mesh (OBJ)...").clicked() {
+                if ui.button("Import mesh...").clicked() {
                     ui.close_menu();
                     self.import_mesh_dialog();
                 }
@@ -4215,9 +4642,12 @@ impl AppState {
                 }
             });
             ui.menu_button("Mode", |ui| {
-                ui.add_enabled(false, egui::Button::new("Bake Mesh Maps   F8"));
+                if ui.button("Bake Mesh Maps   F8").clicked() {
+                    self.open_bake();
+                    ui.close_menu();
+                }
                 if ui.button("Painting   F9").clicked() {
-                    self.material = false;
+                    self.set_painting();
                     ui.close_menu();
                 }
                 if ui.add_enabled(self.path_trace_supported, egui::Button::new("Rendering   F10")).clicked() {
@@ -4226,15 +4656,22 @@ impl AppState {
                 }
                 if ui.button("Material (graph)").clicked() {
                     self.material = true;
+                    self.baking = false;
                     ui.close_menu();
                 }
             });
             ui.menu_button("Window", |ui| {
                 ui.set_min_width(200.0);
                 ui.menu_button("Views", |ui| {
-                    let panes: &[Pane] = if self.material { &Pane::MATERIAL } else { &Pane::ALL };
+                    let panes: &[Pane] = if self.baking {
+                        &Pane::BAKE
+                    } else if self.material {
+                        &Pane::MATERIAL
+                    } else {
+                        &Pane::ALL
+                    };
                     for &pane in panes {
-                        let d = if self.material { &mut self.dock_mat } else { &mut self.dock };
+                        let d = self.mode_dock();
                         let mut on = d.contains(pane);
                         if w::checkbox(ui, &mut on, pane.title()).clicked() {
                             if on {
@@ -4275,11 +4712,13 @@ impl AppState {
                 // the layout of the mode on screen only
                 if ui.button("Reset layout").clicked() {
                     ui.close_menu();
-                    if self.material {
-                        self.dock_mat = dock::material_layout();
+                    *self.mode_dock() = if self.baking {
+                        dock::bake_layout()
+                    } else if self.material {
+                        dock::material_layout()
                     } else {
-                        self.dock = dock::default_layout();
-                    }
+                        dock::default_layout()
+                    };
                 }
             });
             ui.menu_button("Viewport", |ui| {
@@ -4297,6 +4736,10 @@ impl AppState {
                 }
             });
             ui.menu_button("Help", |ui| {
+                if ui.button("Setup...").on_hover_text("Style, font, highlight, animation, layout and autosave").clicked() {
+                    ui.close_menu();
+                    self.open_setup();
+                }
                 ui.label("ShardStroke (early build)");
             });
         });
@@ -4380,8 +4823,9 @@ impl AppState {
                 let hov = ui.ctx().animate_bool_with_time(resp.id.with("hov"), resp.hovered(), theme::anim(0.16));
                 let p = ui.painter();
                 let [r, g, b] = theme::accent_rgb();
-                p.rect_filled(rect, 0.0, w::mix(Color32::TRANSPARENT, Color32::from_rgba_unmultiplied(r, g, b, 56), on));
-                p.rect_filled(rect, 0.0, w::mix(Color32::TRANSPARENT, theme::TEXT, hov));
+                let rad = theme::radius() as f32;
+                p.rect_filled(rect, rad, w::mix(Color32::TRANSPARENT, Color32::from_rgba_unmultiplied(r, g, b, 56), on));
+                p.rect_filled(rect, rad, w::mix(Color32::TRANSPARENT, theme::TEXT, hov));
                 p.rect_filled(Rect::from_min_size(pos2(rect.max.x + 1.0, rect.min.y + 6.0), vec2(2.0, (rect.height() - 12.0) * on)), 0.0, theme::accent());
                 let col = w::mix(w::mix(theme::TEXT_DIM, theme::TEXT, on), theme::BG_VIEWPORT, hov);
                 crate::icons::draw(p, rect.shrink(8.0), icon, col);
@@ -4881,7 +5325,9 @@ impl AppState {
         }
         let iface = resource.and_then(|r| {
             if !self.iface_cache.contains_key(&r) {
-                let i = self.bitmaps.as_ref().and_then(|b| b.sbsar_interface(&r)).map(std::sync::Arc::new);
+                let i = shard_compose::native::interface(&r)
+                    .or_else(|| self.bitmaps.as_ref().and_then(|b| b.sbsar_interface(&r)))
+                    .map(std::sync::Arc::new);
                 self.iface_cache.insert(r.clone(), i);
             }
             self.iface_cache.get(&r).cloned().flatten()
@@ -4891,7 +5337,7 @@ impl AppState {
         let cat = iface.as_ref().map(|i| i.category.to_lowercase()).unwrap_or_default();
         let kind = if is_filter || cat.contains("filter") {
             PanelKind::Filter
-        } else if graph.as_deref().is_some_and(|n| n.starts_with("mg_")) {
+        } else if graph.as_deref().is_some_and(|n| n.starts_with("mg_")) || cat == "generator" {
             PanelKind::Generator
         } else {
             PanelKind::Fill
@@ -4915,7 +5361,7 @@ impl AppState {
                 .sources
                 .iter()
                 .filter_map(|s| match s {
-                    Source::Procedural { procedural, .. } => procedural.resource.clone(),
+                    Source::Procedural { procedural, .. } if !shard_compose::penumbra::is_graph_source(procedural) => procedural.resource.clone(),
                     Source::Bitmap { resource, .. } => resource.clone(),
                     _ => None,
                 })
@@ -4928,11 +5374,18 @@ impl AppState {
         let Some(e) = props_effect_mut(&mut self.stacks[a].layers, &path, pos, in_mask) else { return false };
         let mut changed = false;
         let mut open_picker: Option<usize> = None;
+        let mut graph_act: Option<graph::GraphAct> = None;
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             match (&mut e.kind, kind) {
                 (K::Fill(f), PanelKind::Fill) => {
                     changed |= draw_fill_section(ui, f);
-                    changed |= draw_fill_sources(ui, f, in_mask, iface.as_deref(), &slot_thumbs, ctx_res, &mut open_picker);
+                    if f.graph.is_some() {
+                        let (c, act) = graph::draw_graph_section(ui, f);
+                        changed |= c;
+                        graph_act = graph_act.or(act);
+                    } else {
+                        changed |= draw_fill_sources(ui, f, in_mask, iface.as_deref(), &slot_thumbs, ctx_res, &mut open_picker);
+                    }
                 }
                 (K::Fill(f), _) => {
                     // generator: its graph parameters only
@@ -4964,6 +5417,12 @@ impl AppState {
         if changed {
             self.mark_recompose();
             self.mask_reeval = true;
+        }
+        if let (Some(act), Some(uid)) = (graph_act, shard_model::edit::uid_at(&self.stacks[a].layers, &path)) {
+            match act {
+                graph::GraphAct::Edit => self.open_layer_graph(a, uid),
+                graph::GraphAct::SaveMaterial => self.ask_material_name(Some((a, uid))),
+            }
         }
         if let Some(k) = open_picker {
             self.open_picker(path, pos, in_mask, k);
@@ -5715,7 +6174,11 @@ impl AppState {
         }
         if open {
             w::slider(ui, "Size", &mut b.radius, 1.0..=200.0, 0, true);
-            w::slider(ui, "Minimum Size (%)", &mut 5.0, 0.0..=100.0, 0, false);
+            pen_toggle(ui, "Size pen pressure", &mut b.pressure_size);
+            let mut min = b.size_min * 100.0;
+            if w::slider(ui, "Minimum Size (%)", &mut min, 0.0..=100.0, 0, b.pressure_size) {
+                b.size_min = min / 100.0;
+            }
             w::slider(ui, "Spacing", &mut b.spacing, 1.0..=200.0, 0, true);
         }
         let (open, reset, _) = w::section(ui, "opacity", "Opacity", true);
@@ -5728,27 +6191,40 @@ impl AppState {
             if w::slider(ui, "Flow", &mut flow, 1.0..=100.0, 0, true) {
                 b.flow = flow / 100.0;
             }
-            w::slider(ui, "Minimum Flow (%)", &mut 5.0, 0.0..=100.0, 0, false);
+            pen_toggle(ui, "Flow pen pressure", &mut b.pressure_flow);
+            let mut min = b.flow_min * 100.0;
+            if w::slider(ui, "Minimum Flow (%)", &mut min, 0.0..=100.0, 0, b.pressure_flow) {
+                b.flow_min = min / 100.0;
+            }
             let mut op = b.opacity * 100.0;
             if w::slider(ui, "Stroke opacity", &mut op, 1.0..=100.0, 0, true) {
                 b.opacity = op / 100.0;
             }
         }
-        let (open, _, _) = w::section(ui, "orientation", "Orientation", true);
+        let (open, reset, _) = w::section(ui, "orientation", "Orientation", true);
+        if reset {
+            b.angle = 0.0;
+            b.follow_path = false;
+        }
         if open {
-            w::slider(ui, "Angle", &mut 0.0, 0.0..=360.0, 0, false);
-            ui.add_enabled_ui(false, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label("Follow Path");
-                    ui.add_sized([ui.available_width(), 20.0], egui::Button::new("Off"));
-                });
+            w::slider(ui, "Angle", &mut b.angle, 0.0..=360.0, 0, true);
+            ui.horizontal(|ui| {
+                ui.label("Follow Path");
+                let label = if b.follow_path { "On" } else { "Off" };
+                if ui.add_sized([ui.available_width(), 20.0], egui::Button::new(label).selected(b.follow_path)).clicked() {
+                    b.follow_path = !b.follow_path;
+                }
             });
         }
-        let (open, _, _) = w::section(ui, "jitter", "Jitter", false);
+        let (open, reset, _) = w::section(ui, "jitter", "Jitter", false);
+        if reset {
+            (b.size_jitter, b.flow_jitter, b.angle_jitter, b.position_jitter) = (0.0, 0.0, 0.0, 0.0);
+        }
         if open {
-            for l in ["Size Jitter", "Flow Jitter", "Angle Jitter", "Position Jitter"] {
-                w::slider(ui, l, &mut 0.0, 0.0..=1.0, 2, false);
-            }
+            w::slider(ui, "Size Jitter", &mut b.size_jitter, 0.0..=1.0, 2, true);
+            w::slider(ui, "Flow Jitter", &mut b.flow_jitter, 0.0..=1.0, 2, true);
+            w::slider(ui, "Angle Jitter", &mut b.angle_jitter, 0.0..=180.0, 0, true);
+            w::slider(ui, "Position Jitter", &mut b.position_jitter, 0.0..=1.0, 2, true);
         }
         let (open, _, _) = w::section(ui, "projection", "Projection", false);
         if open {
@@ -5761,21 +6237,55 @@ impl AppState {
     }
 
     fn alpha_section(&mut self, ui: &mut egui::Ui) {
-        ui.add_enabled_ui(false, |ui| resource_button(ui, "Alpha", "Shape (Default)"));
-        for (id, label) in [("attr", "Attributes"), ("cs", "Color Spaces"), ("res", "Resolution")] {
-            w::section(ui, id, label, false);
+        let b = &mut self.scene.brush;
+        let current = match b.alpha {
+            Some(id) if id.starts_with("file:") => std::path::Path::new(&id[5..]).file_name().map_or(id.to_string(), |n| n.to_string_lossy().into_owned()),
+            Some(id) => shard_compose::native::alphas().find(|a| a.0 == id).map_or(id, |a| a.1).to_string(),
+            None => "Round (default)".to_string(),
+        };
+        let mut load = false;
+        ui.horizontal(|ui| {
+            ui.label("Alpha");
+            egui::ComboBox::from_id_salt("brush_alpha").selected_text(current).width(ui.available_width()).show_ui(ui, |ui| {
+                if ui.selectable_label(b.alpha.is_none(), "Round (default)").clicked() {
+                    b.set_alpha(None);
+                }
+                for (id, label) in shard_compose::native::alphas() {
+                    if ui.selectable_label(b.alpha == Some(id), label).clicked() {
+                        b.set_alpha(Some(id));
+                    }
+                }
+                ui.separator();
+                load = ui.selectable_label(false, "Load image...").clicked();
+            });
+        });
+        if load {
+            let pick = rfd::FileDialog::new().add_filter("Image", &["png", "jpg", "jpeg", "tga", "bmp", "tif", "tiff", "exr"]).pick_file();
+            if let Some(path) = pick {
+                // a few bytes per picked file for the whole session: the brush stays `Copy`
+                let id: &'static str = Box::leak(format!("file:{}", path.display()).into_boxed_str());
+                b.set_alpha(Some(id));
+            }
         }
         let (open, reset, _) = w::section(ui, "params", "Parameters", true);
-        let b = &mut self.scene.brush;
         if reset {
             b.hardness = 0.5;
+            b.set_alpha(b.alpha);
         }
         if open {
-            w::slider(ui, "Hardness", &mut b.hardness, 0.0..=1.0, 2, true);
-            w::slider(ui, "Roundness", &mut 1.0, 0.0..=1.0, 0, false);
-            w::slider(ui, "Size X", &mut 1.0, 0.0..=1.0, 0, false);
-            w::slider(ui, "Size Y", &mut 1.0, 0.0..=1.0, 0, false);
-            ui.add_enabled(false, egui::Button::new("Restore defaults"));
+            let iface = b.alpha.and_then(|id| shard_compose::native::interface(&format!("{}{id}", shard_compose::native::SCHEME)));
+            match iface {
+                None => {
+                    w::slider(ui, "Hardness", &mut b.hardness, 0.0..=1.0, 2, true);
+                }
+                Some(i) => {
+                    for (param, v) in i.params.iter().zip(b.alpha_params.iter_mut()) {
+                        if let shard_formats::sbsar::Widget::Slider { min, max, .. } = param.widget {
+                            w::slider(ui, &param.label, v, min..=max, if param.ty == 4 { 0 } else { 2 }, true);
+                        }
+                    }
+                }
+            }
         }
         w::section(ui, "advblend", "Advanced Blending", false);
     }
@@ -5783,10 +6293,25 @@ impl AppState {
     fn material_section(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(3.0, 3.0);
+            let b = &mut self.scene.brush;
             for (i, c) in ["color", "height", "rough", "metal", "nrm", "op", "emiss"].iter().enumerate() {
-                let on = i == 0;
-                let b = egui::Button::new(RichText::new(*c).size(10.0)).selected(on).min_size(vec2(0.0, 18.0));
-                ui.add_enabled(false, b);
+                let on = match i {
+                    0 => b.color_on,
+                    1 => b.height.is_some(),
+                    2 => b.roughness.is_some(),
+                    3 => b.metallic.is_some(),
+                    _ => false,
+                };
+                let chip = egui::Button::new(RichText::new(*c).size(10.0)).selected(on).min_size(vec2(0.0, 18.0));
+                if ui.add_enabled(i < 4, chip).clicked() {
+                    match i {
+                        0 => b.color_on = !b.color_on,
+                        1 => b.height = if on { None } else { Some(0.0) },
+                        2 => b.roughness = if on { None } else { Some(0.5) },
+                        3 => b.metallic = if on { None } else { Some(0.0) },
+                        _ => {}
+                    }
+                }
             }
         });
         ui.add_enabled_ui(false, |ui| resource_button(ui, "Material mode", "No Resource Selected"));
@@ -5818,8 +6343,16 @@ impl AppState {
             let (rect, _) = ui.allocate_exact_size(vec2(22.0, 24.0), Sense::hover());
             crate::icons::draw(ui.painter(), rect, Icon::Dropper, theme::TEXT_DIM);
         });
-        for l in ["Height", "Roughness", "Metallic"] {
-            ui.add_enabled_ui(false, |ui| resource_button(ui, l, "uniform color"));
+        let b = &mut self.scene.brush;
+        for (l, v, range) in [("Height", &mut b.height, -1.0..=1.0), ("Roughness", &mut b.roughness, 0.0..=1.0), ("Metallic", &mut b.metallic, 0.0..=1.0)] {
+            match v {
+                Some(x) => {
+                    w::slider(ui, l, x, range, 2, true);
+                }
+                None => {
+                    ui.add_enabled_ui(false, |ui| resource_button(ui, l, "off"));
+                }
+            }
         }
         ui.add_enabled_ui(false, |ui| resource_button(ui, "Normal", "uniform color"));
     }
@@ -5879,7 +6412,7 @@ impl AppState {
             egui::Frame::new()
                 .fill(if fill_alpha { theme::card() } else { theme::PANEL })
                 .stroke(Stroke::new(1.0, theme::BORDER))
-                .corner_radius(theme::RADIUS_CARD)
+                .corner_radius(theme::radius_card())
                 .inner_margin(egui::Margin::symmetric(6, 3))
         };
         // the display controls are their own group in the top-right corner; the tool's quickbar is centred on
@@ -5910,9 +6443,9 @@ impl AppState {
                     let (r, resp) = ui.allocate_exact_size(vec2(18.0, 26.0), Sense::click());
                     let p = ui.painter();
                     if self.shading_open {
-                        p.rect_filled(r, theme::RADIUS as f32, theme::accent_soft());
+                        p.rect_filled(r, theme::radius() as f32, theme::accent_soft());
                     } else if resp.hovered() {
-                        p.rect_filled(r, theme::RADIUS as f32, theme::WIDGET_HOVER);
+                        p.rect_filled(r, theme::radius() as f32, theme::WIDGET_HOVER);
                     }
                     crate::icons::draw(p, r.shrink2(vec2(2.0, 6.0)), Icon::ChevronDown, if self.shading_open { theme::accent_hover() } else { theme::TEXT });
                     if resp.on_hover_text("Viewport shading: environment, color, antialiasing").clicked() {
@@ -6443,6 +6976,10 @@ impl AppState {
             Pane::GraphParameters => self.graph_params_pane(ui),
             Pane::Outputs => self.outputs_pane(ui),
             Pane::View2d => self.view2d_pane(ui),
+            Pane::BakeTextureSets => self.bake_sets_pane(ui),
+            Pane::MeshMapBakers => self.mesh_map_bakers_pane(ui),
+            Pane::BakeCommonSettings | Pane::MeshMapSettings => self.bake_settings_pane(ui),
+            Pane::BakingLog => self.baking_log_pane(ui),
         }
     }
 
@@ -6467,6 +7004,12 @@ impl AppState {
                 dock::save_material_layout_json(&json);
             }
             self.material_saved = json;
+        }
+        if let Some(json) = dock::layout_json(&self.dock_bake) {
+            if json != self.bake_saved && !self.bake_saved.is_empty() {
+                dock::save_layout_to(dock::LayoutKind::Bake, &json);
+            }
+            self.bake_saved = json;
         }
     }
 
@@ -6533,14 +7076,31 @@ impl AppState {
                     self.layer_action(LayerAction::AddGroup);
                 }
                 w::icon_button(ui, Icon::Sphere, 24.0, false, false).on_hover_text("Add smart material");
+                if w::icon_button(ui, Icon::Shader, 24.0, false, true).on_hover_text("Add procedural layer").clicked() {
+                    self.add_procedural_layer();
+                }
                 if w::icon_button(ui, Icon::Bucket, 24.0, false, true).on_hover_text("Add fill layer").clicked() {
                     self.add_fill_layer();
                 }
-                w::icon_button(ui, Icon::Brush, 24.0, false, false).on_hover_text("Add paint layer");
+                if w::icon_button(ui, Icon::Brush, 24.0, false, true).on_hover_text("Add paint layer").clicked() {
+                    self.add_paint_layer();
+                }
                 if w::icon_button(ui, Icon::Mask, 24.0, false, true).on_hover_text("Add white mask").clicked() {
                     self.layer_action(LayerAction::AddMask(true));
                 }
-                w::icon_button(ui, Icon::Wand, 24.0, false, false).on_hover_text("Add effect");
+                let resp = w::icon_button(ui, Icon::Wand, 24.0, false, true).on_hover_text("Add filter");
+                let popup = resp.id.with("add_filter");
+                if resp.clicked() {
+                    ui.memory_mut(|m| m.toggle_popup(popup));
+                }
+                egui::popup::popup_below_widget(ui, popup, &resp, egui::PopupCloseBehavior::CloseOnClick, |ui| {
+                    ui.set_min_width(200.0);
+                    for (id, label) in shard_compose::native::filters() {
+                        if ui.button(label).clicked() {
+                            self.layer_action(LayerAction::AddFilter(id));
+                        }
+                    }
+                });
             });
         });
         ui.add_space(4.0);
@@ -6655,6 +7215,17 @@ impl AppState {
     }
 
     /// Add a fill layer on top of the **active texture set's** stack.
+    fn add_paint_layer(&mut self) {
+        self.sync_stacks();
+        let a = self.active();
+        let st = &mut self.stacks[a];
+        let n = st.layers.len() + 1;
+        st.layers.insert(0, new_paint_layer(&format!("Paint layer {n}")));
+        st.session_layers += 1;
+        st.selected = Some(vec![0]);
+        self.mark_recompose();
+    }
+
     fn add_fill_layer(&mut self) {
         self.sync_stacks();
         let c = self.scene.brush.color;
@@ -6672,6 +7243,12 @@ impl AppState {
     pub fn layer_action(&mut self, act: LayerAction) {
         use shard_model::edit as ed;
         let a = self.active();
+        if act == LayerAction::EditGraph {
+            if let Some(uid) = self.stacks[a].selected.as_ref().and_then(|p| ed::uid_at(&self.stacks[a].layers, p)) {
+                self.open_layer_graph(a, uid);
+            }
+            return;
+        }
         let st = &mut self.stacks[a];
         let sel = st.selected.clone();
         let mut done = true;
@@ -6749,6 +7326,91 @@ impl AppState {
                 }
                 None => done = false,
             },
+            (LayerAction::AddFilter(id), sel) => {
+                let Some(proc_) = shard_compose::native::procedural(id) else { return };
+                let all = ChannelSet(u128::MAX);
+                let effect = Effect {
+                    uid: shard_model::next_uid(),
+                    visible: true,
+                    channels: all,
+                    label: None,
+                    blend: vec![ChannelBlend { mode: BlendMode::NORMAL, channels: all, opacity: 1.0 }],
+                    kind: EffectKind::Filter { procedural: Some(proc_) },
+                };
+                let into_mask = sel.is_some() && self.mask_open_ui == sel;
+                let picked = match sel {
+                    Some(p) => ed::layer_at_mut(&mut st.layers, &p).map(|l| match l.mask.as_mut().filter(|_| into_mask) {
+                        Some(m) => {
+                            m.effects.push(effect);
+                            m.explicit = true;
+                            (p.clone(), m.effects.len() - 1, true)
+                        }
+                        None => {
+                            l.content.push(effect);
+                            (p.clone(), l.content.len() - 1, false)
+                        }
+                    }),
+                    None => {
+                        let n = st.layers.len() + 1;
+                        st.layers.insert(
+                            0,
+                            Layer {
+                                uid: shard_model::next_uid(),
+                                kind: LayerKind::Layer,
+                                name: format!("Filter layer {n}"),
+                                visible: true,
+                                blend: vec![],
+                                content: vec![effect],
+                                mask: None,
+                                children: vec![],
+                            },
+                        );
+                        st.session_layers += 1;
+                        st.selected = Some(vec![0]);
+                        Some((vec![0], 0, false))
+                    }
+                };
+                match picked {
+                    Some(sel) => {
+                        self.props_sel = Some(sel);
+                        self.pending_focus = Some(Pane::Properties);
+                    }
+                    None => done = false,
+                }
+            }
+            (LayerAction::AddGenerator(id), Some(p)) => {
+                let Some(proc_) = shard_compose::native::procedural(id) else { return };
+                let all = ChannelSet(u128::MAX);
+                let effect = Effect {
+                    uid: shard_model::next_uid(),
+                    visible: true,
+                    channels: all,
+                    label: None,
+                    blend: vec![ChannelBlend { mode: BlendMode::NORMAL, channels: all, opacity: 1.0 }],
+                    kind: EffectKind::Fill(Fill {
+                        projection: Projection::Uv,
+                        filtering: 2,
+                        uv: UvTransform::default(),
+                        sources: vec![Source::Procedural { channels: all, procedural: proc_, opacity: 1.0 }],
+                        projector: None,
+                        graph: None,
+                    }),
+                };
+                match ed::layer_at_mut(&mut st.layers, &p) {
+                    Some(l) => {
+                        if l.mask.as_ref().map(|m| m.effects.is_empty() && !m.explicit && m.initial != 0).unwrap_or(true) {
+                            ed::add_mask(l, false);
+                        }
+                        let m = l.mask.as_mut().expect("mask just added");
+                        m.effects.push(effect);
+                        m.explicit = true;
+                        self.props_sel = Some((p.clone(), m.effects.len() - 1, true));
+                        self.mask_open_ui = Some(p);
+                        self.pending_focus = Some(Pane::Properties);
+                    }
+                    None => done = false,
+                }
+            }
             (LayerAction::ClearMask, Some(p)) => match ed::layer_at_mut(&mut st.layers, &p).and_then(|l| l.mask.as_mut()) {
                 Some(m) if !m.effects.is_empty() => {
                     m.effects.clear();
@@ -6757,6 +7419,12 @@ impl AppState {
                 _ => done = false,
             },
             _ => done = false,
+        }
+        if done && matches!(act, LayerAction::Duplicate | LayerAction::Paste) {
+            let st = &mut self.stacks[a];
+            if let Some(l) = st.selected.clone().and_then(|p| ed::layer_at_mut(&mut st.layers, &p)) {
+                shard_model::penumbra::rekey(l, act == LayerAction::Duplicate);
+            }
         }
         if done {
             self.mark_recompose();
@@ -6914,6 +7582,7 @@ fn new_fill_layer(name: &str, color: [f32; 3]) -> Layer {
                     opacity: 1.0,
                 }],
                 projector: None,
+                graph: None,
             }),
         }],
         mask: None,
@@ -7017,6 +7686,12 @@ pub enum LayerAction {
     InvertMaskBackground,
     /// Empties the mask (its background stays).
     ClearMask,
+    /// A native filter on top of the open mask, else of the layer's content (a new filter layer without a selection).
+    AddFilter(&'static str),
+    /// A native generator as a fill on top of the layer's mask (a black mask is added first when it has none).
+    AddGenerator(&'static str),
+    /// Open a procedural layer's graph in MATERIAL.
+    EditGraph,
 }
 
 /// The levels effect "Invert mask" puts on top of a mask: input 0..1 to output 1..0.
@@ -7688,7 +8363,9 @@ fn effect_label(e: &Effect) -> String {
             .sources
             .iter()
             .find_map(|s| match s {
-                Source::Procedural { procedural, .. } => procedural.graph_name().map(str::to_string),
+                Source::Procedural { procedural, .. } => {
+                    shard_compose::native::label(procedural).or_else(|| procedural.graph_name()).map(str::to_string)
+                }
                 Source::Bitmap { .. } => Some("Bitmap".into()),
                 Source::Reference { .. } => Some("Reference".into()),
                 Source::Uniform { .. } => Some("Fill".into()),
@@ -7699,9 +8376,11 @@ fn effect_label(e: &Effect) -> String {
         EffectKind::Eraser(a) => format!("Eraser ({})", a.strokes.len()),
         EffectKind::Smudge(a) => format!("Smudge ({})", a.strokes.len()),
         EffectKind::Group { children } => format!("Paint group ({})", children.len()),
-        EffectKind::Filter { procedural } => {
-            procedural.as_ref().and_then(|p| p.graph_name()).unwrap_or("Filter").to_string()
-        }
+        EffectKind::Filter { procedural } => procedural
+            .as_ref()
+            .and_then(|p| shard_compose::native::label(p).or_else(|| p.graph_name()))
+            .unwrap_or("Filter")
+            .to_string(),
         EffectKind::Levels(_) => "Levels".into(),
         EffectKind::Anchor { name } => name.clone().unwrap_or_else(|| "Anchor point".into()),
         EffectKind::Decal(h) => format!("Polygon fill ({})", h.len()),
@@ -7894,6 +8573,12 @@ fn layer_rows(ui: &mut egui::Ui, layers: &mut [Layer], depth: usize, path: &mut 
         resp.context_menu(|ui| {
             let has_mask = layers[i].mask.is_some();
             let mut act: Option<LayerAction> = None;
+            if graph::has_editor(&layers[i]) {
+                if ui.button("Edit graph").clicked() {
+                    act = Some(LayerAction::EditGraph);
+                }
+                ui.separator();
+            }
             if ui.button("Duplicate   Ctrl+D").clicked() {
                 act = Some(LayerAction::Duplicate);
             }
@@ -7935,6 +8620,20 @@ fn layer_rows(ui: &mut egui::Ui, layers: &mut [Layer], depth: usize, path: &mut 
                     act = Some(LayerAction::ClearMask);
                 }
             }
+            ui.menu_button("Add filter", |ui| {
+                for (id, label) in shard_compose::native::filters() {
+                    if ui.button(label).clicked() {
+                        act = Some(LayerAction::AddFilter(id));
+                    }
+                }
+            });
+            ui.menu_button("Add generator", |ui| {
+                for (id, label) in shard_compose::native::generators() {
+                    if ui.button(label).clicked() {
+                        act = Some(LayerAction::AddGenerator(id));
+                    }
+                }
+            });
             ui.add_enabled(false, egui::Button::new("Add anchor point   MISSING"));
             ui.separator();
             if ui.button("Copy   Ctrl+C").clicked() {
@@ -8119,7 +8818,7 @@ fn layer_rows(ui: &mut egui::Ui, layers: &mut [Layer], depth: usize, path: &mut 
             }
         } else {
             // a name that does not fit ends in an ellipsis and shows in full on hover
-            let room = (rect.max.x - 84.0 - x - 2.0).max(24.0);
+            let room = (rect.max.x - 84.0 - x - 2.0 - if graph::has_editor(&layers[i]) { 38.0 } else { 0.0 }).max(24.0);
             let mut job = egui::text::LayoutJob::single_section(
                 name.to_string(),
                 egui::TextFormat::simple(FontId::proportional(10.0), name_col),
@@ -8139,6 +8838,17 @@ fn layer_rows(ui: &mut egui::Ui, layers: &mut [Layer], depth: usize, path: &mut 
             }
         }
 
+        if graph::has_editor(&layers[i]) && !renaming_here {
+            let er = Rect::from_min_size(pos2(rect.max.x - 84.0 - 36.0, cy - 9.0), vec2(32.0, 18.0));
+            let eresp = ui.interact(er, ui.id().with(("edit_graph", path.clone())), Sense::click());
+            let on = ui.ctx().animate_bool_with_time(eresp.id, eresp.hovered(), theme::anim(0.16));
+            p.rect_filled(er, 0.0, w::mix(theme::WELL, theme::TEXT, on));
+            p.rect_stroke(er, 0.0, Stroke::new(1.0, w::mix(theme::accent(), theme::TEXT, on)), egui::StrokeKind::Inside);
+            p.text(er.center(), Align2::CENTER_CENTER, "EDIT", FontId::proportional(8.0), w::mix(theme::accent(), theme::BG_VIEWPORT, on));
+            if eresp.on_hover_text("Open this layer's graph").clicked() {
+                *lc.action = Some((LayerAction::EditGraph, path.clone()));
+            }
+        }
         // blend + opacity (stacked, right)
         let (mut mode, op) = blend_of(&layers[i], lc.ch);
         let mut opacity = op * 100.0;
@@ -8698,6 +9408,40 @@ mod tests {
         assert_eq!(st.mask_open_ui, None, "another layer's mask is not lit with the selection");
     }
 
+    /// Add filter puts a native filter on top of the open mask, else of the selected layer's content, else in a new
+    /// filter layer; the properties tab follows it with the filter's own parameters.
+    #[test]
+    fn add_filter_targets_mask_content_or_new_layer() {
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let mut st = settled(&ctx);
+        let a = st.active();
+        let mut masked = new_fill_layer("Masked", [0.5; 3]);
+        shard_model::edit::add_mask(&mut masked, true);
+        st.stacks[a].layers = vec![masked];
+        let native = |e: &Effect| matches!(&e.kind, EffectKind::Filter { procedural: Some(p) } if shard_compose::native::is_native(p));
+        st.stacks[a].selected = Some(vec![0]);
+        st.mask_open_ui = Some(vec![0]);
+        st.layer_action(LayerAction::AddFilter("blur"));
+        assert!(st.stacks[a].layers[0].mask.as_ref().unwrap().effects.last().is_some_and(native), "into the open mask");
+        assert_eq!(st.props_sel, Some((vec![0], 0, true)));
+        assert!(matches!(st.props_panel(), Some((PanelKind::Filter, Some(i))) if i.params.len() == 1));
+        st.mask_open_ui = None;
+        st.layer_action(LayerAction::AddFilter("sharpen"));
+        assert!(st.stacks[a].layers[0].content.last().is_some_and(native), "into the layer content");
+        st.stacks[a].selected = None;
+        st.layer_action(LayerAction::AddFilter("hsl"));
+        assert_eq!(st.stacks[a].layers.len(), 2, "a new filter layer");
+        assert_eq!(effect_label(&st.stacks[a].layers[0].content[0]), "Hue / saturation / lightness");
+        st.stacks[a].selected = Some(vec![0]);
+        st.layer_action(LayerAction::AddGenerator("clouds"));
+        let m = st.stacks[a].layers[0].mask.as_ref().expect("a mask for the generator");
+        assert_eq!(m.initial, 0, "on a black mask");
+        assert_eq!(effect_label(m.effects.last().unwrap()), "Clouds");
+        assert_eq!(st.mask_open_ui, Some(vec![0]));
+        assert!(matches!(st.props_panel(), Some((PanelKind::Generator, Some(i))) if i.params.len() == 4));
+    }
+
     /// Invert mask toggles an inversion on top of the mask, Invert mask background swaps black and white,
     /// Clear mask empties it and keeps the mask.
     #[test]
@@ -8745,6 +9489,268 @@ mod tests {
         assert!(st.status.starts_with("Redo: Hide layer"));
     }
 
+    /// A stroke on a paint layer is stored in it with the brush material: colour and every channel switched on.
+    #[test]
+    fn stroke_on_a_paint_layer_keeps_the_brush_material() {
+        let mut st = AppState::new();
+        st.add_paint_layer();
+        st.scene.brush.roughness = Some(0.3);
+        st.scene.brush.metallic = None;
+        (st.scene.brush.angle, st.scene.brush.angle_jitter, st.scene.brush.follow_path) = (90.0, 30.0, true);
+        (st.scene.brush.size_jitter, st.scene.brush.flow_jitter, st.scene.brush.position_jitter) = (0.4, 0.2, 0.5);
+        let a = st.active();
+        st.paint_begin(1.0, (800.0, 800.0), glam::Vec2::new(0.0, 0.0));
+        st.paint_move(1.0, (800.0, 800.0), glam::Vec2::new(0.05, 0.02), Some(glam::Vec2::new(0.0, 0.0)));
+        st.end_stroke();
+        let l = &st.stacks[a].layers[0];
+        let Some(EffectKind::Paint(act)) = l.content.last().map(|e| &e.kind) else { panic!("paint action") };
+        assert_eq!(act.strokes.len(), 1);
+        assert_eq!(act.strokes[0].keys.len(), 2);
+        let b = &act.brush;
+        assert!((b.rotation - std::f32::consts::FRAC_PI_2).abs() < 1e-5 && (b.rotation_jitter - 30f32.to_radians()).abs() < 1e-5);
+        assert!(b.follow_path && b.size_jitter == 0.4 && b.flow_jitter == 0.2 && b.position_jitter == 0.5);
+        let value = |bit: u32| act.color.iter().find_map(|s| match s {
+            Source::Uniform { channels, color: Some(c), .. } if channels.contains(bit) => Some(c[0]),
+            _ => None,
+        });
+        assert!(value(0).is_some(), "colour");
+        assert_eq!(value(7), Some(0.3), "roughness");
+        assert_eq!(value(13), None, "metallic switched off");
+        assert!(st.overlay_clear.contains_key(&a), "the live preview waits for the composition");
+        st.layer_action(LayerAction::Duplicate);
+        st.scene.tool = Tool::Eraser;
+        st.stacks[a].selected = Some(vec![0]);
+        st.paint_begin(1.0, (800.0, 800.0), glam::Vec2::new(0.0, 0.0));
+        st.end_stroke();
+        assert!(matches!(st.stacks[a].layers[0].content.last().map(|e| &e.kind), Some(EffectKind::Eraser(_))));
+    }
+
+    /// What a stroke shows while painting (the colour overlay) is where the composition puts it afterwards: the
+    /// stored stroke replayed on the mesh covers the same texels, so the picture does not jump at mouse up.
+    #[test]
+    fn painted_layer_matches_the_live_stroke() {
+        let mut st = AppState::blank();
+        st.add_paint_layer();
+        st.scene.brush.color = [1.0, 0.0, 0.0];
+        st.scene.brush.radius = 20.0;
+        st.scene.brush.hardness = 1.0;
+        let (vp, aspect) = ((800.0, 800.0), 1.0);
+        let full = live_and_composed(&mut st, 0.05, -0.25);
+        assert!(full.0 > 200 && full.1 > 0.8, "round brush: live {} IoU {:.3}", full.0, full.1);
+        st.scene.pressure = 0.3;
+        let light = live_and_composed(&mut st, -0.25, -0.25);
+        assert!(light.0 < full.0 * 6 / 10 && light.1 > 0.75, "light pen: live {} IoU {:.3}", light.0, light.1);
+        let Some(EffectKind::Paint(a)) = st.stacks[0].layers[0].content.last().map(|e| &e.kind) else { panic!() };
+        assert!(a.strokes.last().is_some_and(|s| s.pressure.iter().all(|p| (*p - 0.3).abs() < 1e-6) && !s.pressure.is_empty()));
+        st.scene.pressure = 1.0;
+        st.scene.brush.set_alpha(Some("alpha_ellipse"));
+        st.scene.brush.alpha_params = [1.0, 0.25, 0.0];
+        st.scene.brush.angle = 90.0;
+        let across = live_and_composed(&mut st, 0.3, -0.25);
+        st.scene.brush.angle = 0.0;
+        let along = live_and_composed(&mut st, -0.45, -0.25);
+        assert!(across.1 > 0.8 && along.1 > 0.75, "ellipse across {across:?} along {along:?}");
+        assert!(along.0 * 2 < across.0, "the angle turns the alpha: across {across:?} along {along:?}");
+        let png = std::env::temp_dir().join(format!("shard_alpha_bar_{}.png", std::process::id()));
+        let side = 64u32;
+        let bar: Vec<u8> = (0..side * side).map(|i| if (i / side).abs_diff(side / 2) < 8 { 255 } else { 0 }).collect();
+        crate::paint::save_png(&png, side, side, &bar.iter().flat_map(|v| [*v, *v, *v, 255]).collect::<Vec<u8>>()).unwrap();
+        st.scene.brush.alpha = Some(Box::leak(format!("file:{}", png.display()).into_boxed_str()));
+        st.scene.brush.angle = 0.0;
+        let picture = live_and_composed(&mut st, 0.18, -0.25);
+        let _ = std::fs::remove_file(&png);
+        assert!(picture.1 > 0.75 && picture.0 * 2 < across.0, "picture alpha {picture:?} against the ellipse across {across:?}");
+        if std::env::var_os("SHARD_TRACE_TIMING").is_some() {
+            eprintln!("round {full:?}, pen 0.3 {light:?}, ellipse across {across:?} along {along:?}, picture bar {picture:?}");
+        }
+    }
+
+    #[test]
+    fn alpha_outline_follows_the_shape() {
+        let mut b = crate::paint::Brush::default();
+        b.set_alpha(Some("alpha_ellipse"));
+        b.alpha_params = [1.0, 0.5, 0.0];
+        let (img, n) = crate::scene::preview_alpha_image(&b).unwrap();
+        let segs = alpha_outline(&img, n, 48);
+        assert!(segs.len() > 40, "{} segments", segs.len());
+        for (x, y) in segs.iter().flatten() {
+            let r = (x * x + (y / 0.5) * (y / 0.5)).sqrt();
+            assert!((r - 1.0).abs() < 0.1, "({x:.2}, {y:.2}) is off the ellipse: {r:.3}");
+        }
+    }
+
+    /// A height stroke shows its relief while it paints: the live normal map bends where the composed one does,
+    /// the same way.
+    #[test]
+    fn height_stroke_shows_relief_live() {
+        let mut st = AppState::blank();
+        st.add_paint_layer();
+        let b = &mut st.scene.brush;
+        (b.color_on, b.height, b.radius, b.hardness) = (false, Some(1.0), 20.0, 0.3);
+        let (vp, aspect) = ((800.0, 800.0), 1.0);
+        let pts: Vec<glam::Vec2> = (0..=20).map(|i| glam::Vec2::new(-0.25 + 0.025 * i as f32, 0.05)).collect();
+        let t = std::time::Instant::now();
+        st.paint_begin(aspect, vp, pts[0]);
+        for w in pts.windows(2) {
+            st.paint_move(aspect, vp, w[1], Some(w[0]));
+            st.scene.texs[0].update_relief_normal(&shard_compose::NormalMix::default());
+        }
+        let live_time = t.elapsed();
+        st.end_stroke();
+        let tex = &st.scene.texs[0];
+        let n = tex.normal.as_ref().expect("live normal map");
+        let comp = st.approx_normal(0, n.w).expect("composed normal");
+        let (mut both, mut live, mut composed, mut agree) = (0usize, 0usize, 0usize, 0usize);
+        for i in 0..(n.w * n.h) as usize {
+            let l = [n.live[i * 4] as f32 / 255.0 - 0.5, n.live[i * 4 + 1] as f32 / 255.0 - 0.5];
+            let c = [comp.data[i * comp.n] - 0.5, comp.data[i * comp.n + 1] - 0.5];
+            let (lb, cb) = (l[0].abs().max(l[1].abs()) > 0.04, c[0].abs().max(c[1].abs()) > 0.04);
+            both += (lb && cb) as usize;
+            live += lb as usize;
+            composed += cb as usize;
+            agree += (lb && cb && l[0] * c[0] + l[1] * c[1] > 0.0) as usize;
+        }
+        let iou = both as f32 / (live + composed - both).max(1) as f32;
+        if std::env::var_os("SHARD_TRACE_TIMING").is_some() {
+            eprintln!("relief live {live} composed {composed} IoU {iou:.3}, same direction {agree}/{both}; 21 moves in {live_time:?}");
+        }
+        assert!(live > 200 && iou > 0.7 && agree as f32 > 0.95 * both as f32, "live {live} composed {composed} IoU {iou:.3} agree {agree}/{both}");
+    }
+
+    /// The brush paints only on a paint layer or an open mask: on a fill layer, or with nothing selected, a
+    /// stroke leaves no paint and changes no layer.
+    #[test]
+    fn painting_needs_a_paint_layer_or_a_mask() {
+        let mut st = AppState::blank();
+        let (vp, aspect) = ((800.0, 800.0), 1.0);
+        let stroke = |st: &mut AppState| {
+            st.paint_begin(aspect, vp, glam::Vec2::new(0.0, 0.0));
+            st.paint_move(aspect, vp, glam::Vec2::new(0.1, 0.0), Some(glam::Vec2::new(0.0, 0.0)));
+            st.end_stroke();
+        };
+        st.stacks[0].selected = None;
+        assert!(!st.can_paint());
+        stroke(&mut st);
+        assert!(!st.scene.texs[0].has_paint(), "nothing selected: no paint");
+        st.add_fill_layer();
+        let before = format!("{:?}", st.stacks[0].layers);
+        assert!(!st.can_paint());
+        stroke(&mut st);
+        assert!(!st.scene.texs[0].has_paint(), "a fill layer is not painted on");
+        assert_eq!(format!("{:?}", st.stacks[0].layers), before, "no layer changed");
+        st.add_paint_layer();
+        assert!(st.can_paint());
+        stroke(&mut st);
+        assert!(st.scene.texs[0].has_paint(), "a paint layer takes the stroke");
+    }
+
+    /// An edit never puts a set that shows a composition back to "loading": no stripes, no grey placeholder, no
+    /// status message, whatever the stack held before (a constant stack shows a solid colour, not an image).
+    #[test]
+    fn an_edit_does_not_reload_the_set() {
+        let mut st = AppState::blank();
+        st.add_paint_layer();
+        st.do_recompose(None);
+        assert!(st.scene.texs[0].shown, "the constant stack is shown at once");
+        let before = st.scene.texs[0].color_at_uv([0.9, 0.9]);
+        let status = st.status.clone();
+        let (vp, aspect) = ((800.0, 800.0), 1.0);
+        st.paint_begin(aspect, vp, glam::Vec2::new(0.0, 0.0));
+        st.paint_move(aspect, vp, glam::Vec2::new(0.1, 0.0), Some(glam::Vec2::new(0.0, 0.0)));
+        st.end_stroke();
+        st.do_recompose(None);
+        assert_eq!(st.loading_sets(), 0, "an edit is not a load");
+        assert_eq!(st.scene.texs[0].color_at_uv([0.9, 0.9]), before, "what is shown stays until the result replaces it");
+        assert_eq!(st.status, status, "no message for an edit");
+    }
+
+    /// A brush without colour shows its roughness while it paints (the shading map is written live), where the
+    /// composition puts it afterwards; the colour overlay stays empty.
+    #[test]
+    fn roughness_stroke_shows_live() {
+        let mut st = AppState::blank();
+        st.add_paint_layer();
+        let b = &mut st.scene.brush;
+        (b.color_on, b.roughness, b.radius, b.hardness) = (false, Some(0.9), 20.0, 1.0);
+        let (vp, aspect) = ((800.0, 800.0), 1.0);
+        let pts: Vec<glam::Vec2> = (0..=20).map(|i| glam::Vec2::new(-0.25 + 0.025 * i as f32, 0.05)).collect();
+        let t = std::time::Instant::now();
+        st.paint_begin(aspect, vp, pts[0]);
+        for w in pts.windows(2) {
+            st.paint_move(aspect, vp, w[1], Some(w[0]));
+        }
+        let live_time = t.elapsed();
+        st.end_stroke();
+        let tex = &st.scene.texs[0];
+        assert!(!tex.has_paint(), "no colour painted");
+        let aux = tex.aux.as_ref().expect("live shading map");
+        let w = tex.w;
+        let comp = st.approx_compose(0, &[7], w);
+        let r = &comp.channels[&7];
+        let (mut both, mut live, mut composed) = (0usize, 0usize, 0usize);
+        for i in 0..(w * tex.h) as usize {
+            let l = aux.data[i * 4 + 1] > 200;
+            let c = r.data[i * r.n] > 0.8;
+            both += (l && c) as usize;
+            live += l as usize;
+            composed += c as usize;
+        }
+        let iou = both as f32 / (live + composed - both).max(1) as f32;
+        if std::env::var_os("SHARD_TRACE_TIMING").is_some() {
+            eprintln!("roughness live {live} composed {composed} IoU {iou:.3}; 21 moves in {live_time:?}");
+        }
+        assert!(live > 200 && iou > 0.8, "live {live} composed {composed} IoU {iou:.3}");
+    }
+
+    /// Paint a horizontal stroke at height `y` from `x0` on a fresh paint layer; texels the live preview painted and
+    /// the overlap (IoU) with the composed layer.
+    fn live_and_composed(st: &mut AppState, y: f32, x0: f32) -> (usize, f32) {
+        st.add_paint_layer();
+        st.scene.texs[0].clear_paint();
+        let (vp, aspect) = ((800.0, 800.0), 1.0);
+        let red = |img: &shard_compose::Image, i: usize| img.data[i * img.n] > 0.5 && img.data[i * img.n + 1] < 0.3;
+        let w0 = st.scene.texs[0].w;
+        let before = st.approx_compose(0, &[0], w0).channels[&0].clone();
+        let pts: Vec<glam::Vec2> = (0..=20).map(|i| glam::Vec2::new(x0 + 0.025 * i as f32, y)).collect();
+        st.paint_begin(aspect, vp, pts[0]);
+        for w in pts.windows(2) {
+            st.paint_move(aspect, vp, w[1], Some(w[0]));
+        }
+        st.end_stroke();
+        let (ov, w, h) = { let (o, w, h) = st.scene.texs[0].overlay(); (o.to_vec(), w, h) };
+        let comp = st.approx_compose(0, &[0], w);
+        let img = &comp.channels[&0];
+        let (mut both, mut live, mut composed) = (0usize, 0usize, 0usize);
+        for i in 0..(w * h) as usize {
+            let l = ov[i * 4 + 3] > 128;
+            let c = red(img, i) && !red(&before, i);
+            both += (l && c) as usize;
+            live += l as usize;
+            composed += c as usize;
+        }
+        let iou = both as f32 / (live + composed - both).max(1) as f32;
+        if std::env::var_os("SHARD_TRACE_STROKES").is_some() {
+            eprintln!("live {live} composed {composed} both {both}");
+        }
+        if std::env::var_os("SHARD_TRACE_TIMING").is_some() && st.scene.brush.alpha.is_none() && st.scene.pressure == 1.0 {
+            for res in [512u32, 1024] {
+                let _ = st.approx_compose(0, &[0, 7, 13], res);
+            }
+            let pts2: Vec<glam::Vec2> = (0..=20).map(|i| glam::Vec2::new(-0.25 + 0.025 * i as f32, -0.1)).collect();
+            st.paint_begin(aspect, vp, pts2[0]);
+            for w in pts2.windows(2) {
+                st.paint_move(aspect, vp, w[1], Some(w[0]));
+            }
+            st.end_stroke();
+            for res in [512u32, 1024] {
+                let t = std::time::Instant::now();
+                let _ = st.approx_compose(0, &[0, 7, 13], res);
+                eprintln!("compose after a new stroke at {res}: {:?}", t.elapsed());
+            }
+        }
+        (live, iou)
+    }
+
     #[test]
     fn project_round_trips_through_a_shard_file() {
         let spp = std::env::var("SHARD_CORPUS").map(|d| std::path::PathBuf::from(d).join("screen.spp")).unwrap_or_default();
@@ -8771,6 +9777,73 @@ mod tests {
         assert!(b.scene.texs[0].has_paint());
         assert_eq!(&b.scene.texs[0].overlay().0[0..4], &[255, 0, 0, 255]);
         std::fs::remove_file(&file).ok();
+    }
+
+    /// Baked mesh maps assigned in a session come back when the saved project is opened again.
+    #[test]
+    fn baked_maps_survive_save_and_open() {
+        let spp = std::env::var("SHARD_CORPUS").map(|d| std::path::PathBuf::from(d).join("screen.spp")).unwrap_or_default();
+        if !spp.exists() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("shard_baked_rt_{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("bakes")).unwrap();
+        let png = dir.join("bakes").join("ao.png");
+        shard_engine::oracle::write_png16(&png, &shard_compose::Image::filled(8, 8, &[0.25])).unwrap();
+        let mut a = AppState::new();
+        a.open_document(&spp);
+        let set = a.stacks[0].name.clone();
+        a.assign_baked(&set, 1, &png);
+        let file = dir.join("p.shard");
+        a.save_project(&file).unwrap();
+
+        let mut b = AppState::new();
+        b.open_document(&file);
+        assert!(!b.status.starts_with("Open failed"), "{}", b.status);
+        let url = b.bake_url(0, Bake::AmbientOcclusion).map(str::to_string).unwrap();
+        assert!(url.starts_with(shard_engine::bake::BAKED) && url.ends_with("ao.png"), "{url}");
+        let img = b.bake_image(0, Bake::AmbientOcclusion).unwrap();
+        assert!((img.data[0] - 0.25).abs() < 1e-3);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn an_imported_mesh_bakes_without_a_project() {
+        let dir = std::env::temp_dir().join(format!("shard_mesh_bake_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let obj = dir.join("plane.obj");
+        std::fs::write(&obj, "v -1 0 -1
+v 1 0 -1
+v 1 0 1
+v -1 0 1
+vt 0 0
+vt 1 0
+vt 1 1
+vt 0 1
+vn 0 1 0
+usemtl Plane
+f 1/1/1 3/3/1 2/2/1
+f 1/1/1 4/4/1 3/3/1
+").unwrap();
+        let mut a = AppState::new();
+        a.scene.load_mesh(&obj).unwrap();
+        a.mesh_imported();
+        a.open_bake();
+        assert!(a.baking, "{}", a.status);
+        a.bake.set_settings[0].common.resolution = shard_engine::bake::types::BakeResolution::from_pixels(256).unwrap();
+        a.bake.set_maps[0] = [false, false, false, true, false, false, false, false, false, false];
+        a.start_bake();
+        let ctx = egui::Context::default();
+        let t0 = std::time::Instant::now();
+        while a.bake.job.is_some() && t0.elapsed().as_secs() < 120 {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            a.bake_window(&ctx);
+        }
+        assert!(a.status.starts_with("Baked 1 map"), "{}", a.status);
+        let img = a.bake_image(0, Bake::AmbientOcclusion).expect("baked AO is assigned");
+        let mid = img.data[(img.h / 2 * img.w + img.w / 2) as usize * img.n as usize];
+        assert!(mid > 0.9, "an open plane is unoccluded: {mid}");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -8898,4 +9971,12 @@ mod tests {
 /// Diagnostic note on stderr (the in-app log arrives with the Log panel).
 fn log_note(msg: &str) {
     eprintln!("[shard] {msg}");
+}
+
+/// Whether a layer (its children included) fills from a procedural source, which varies across the surface.
+fn has_procedural_source(layers: &[Layer]) -> bool {
+    layers.iter().any(|l| {
+        l.content.iter().any(|e| matches!(&e.kind, EffectKind::Fill(f) if f.sources.iter().any(|s| matches!(s, shard_model::Source::Procedural { .. }))))
+            || has_procedural_source(&l.children)
+    })
 }
