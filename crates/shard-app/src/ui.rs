@@ -967,7 +967,7 @@ impl AppState {
         theme::set_font(theme::Font::from_u8(st.config.ui_font));
         st.theme_dirty = true;
         // offered once; SHARD_SHOT_SETUP (diagnostic) shows it in a shot
-        st.setup_open = (!st.config.setup_done && std::env::var_os("SHARD_NO_PROMPT").is_none())
+        st.setup_open = (!cfg!(test) && !st.config.setup_done && std::env::var_os("SHARD_NO_PROMPT").is_none())
             || std::env::var_os("SHARD_SHOT_SETUP").is_some();
         if std::env::var_os("SHARD_SHOT_SETUP").is_some() {
             st.setup_k = 1.0;
