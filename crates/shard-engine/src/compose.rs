@@ -95,6 +95,26 @@ pub fn find_bake_url<'a>(urls: &'a [String], set_name: &str, bake: MeshMap) -> O
         .map(|u| u.as_str())
 }
 
+/// Which baked map (usage number) `url` is in the project, if any.
+pub fn baked_usage(urls: &[String], url: &str) -> Option<u32> {
+    let assigned = urls.iter().filter_map(|u| u.strip_prefix(ASSIGN)).find_map(|r| {
+        let mut f = r.splitn(3, ASSIGN).skip(1);
+        let usage = f.next()?.parse().ok()?;
+        (f.next()? == url).then_some(usage)
+    });
+    let maps = [MeshMap::AmbientOcclusion, MeshMap::WorldNormal, MeshMap::NormalBase, MeshMap::Curvature, MeshMap::Position];
+    assigned.or_else(|| maps.into_iter().find(|m| urls.iter().any(|u| u == url) && bake_matches(*m, url)).map(usage_of))
+}
+
+/// The map of `usage` the texture set `set_name` has.
+pub fn baked_url<'a>(urls: &'a [String], set_name: &str, usage: u32) -> Option<&'a str> {
+    let head = assignment_records(set_name, &[(usage, String::new())]).remove(0);
+    let maps = [MeshMap::AmbientOcclusion, MeshMap::WorldNormal, MeshMap::NormalBase, MeshMap::Curvature, MeshMap::Position];
+    urls.iter()
+        .find_map(|u| u.strip_prefix(&head))
+        .or_else(|| maps.into_iter().find(|m| usage_of(*m) == usage).and_then(|m| find_bake_url(urls, set_name, m)))
+}
+
 /// Mesh maps of one texture set for the compositor.
 pub struct SetMaps<'a> {
     pub bitmaps: &'a crate::bitmaps::ProjectBitmaps,
@@ -109,6 +129,7 @@ pub struct SetMaps<'a> {
     pub set_index: usize,
     padded: std::sync::RwLock<std::collections::HashMap<MeshMap, std::sync::Arc<shard_compose::Image>>>,
     surfaces: std::sync::RwLock<std::collections::HashMap<(u32, u32), std::sync::Arc<shard_compose::Surface>>>,
+    parts: std::sync::RwLock<std::collections::HashMap<(Vec<String>, u32, u32), std::sync::Arc<Vec<f32>>>>,
 }
 
 impl<'a> SetMaps<'a> {
@@ -120,7 +141,7 @@ impl<'a> SetMaps<'a> {
         mesh: Option<&'a crate::mesh::Mesh>,
         set_index: usize,
     ) -> Self {
-        Self { bitmaps, urls, set, exact, mesh, set_index, padded: Default::default(), surfaces: Default::default() }
+        Self { bitmaps, urls, set, exact, mesh, set_index, padded: Default::default(), surfaces: Default::default(), parts: Default::default() }
     }
 }
 
@@ -262,6 +283,16 @@ impl shard_compose::MeshMaps for SetMaps<'_> {
         (self.set, self.set_index, self.exact, crate::oracle::is_enabled(), mesh.fingerprint()).hash(&mut h);
         self.urls.hash(&mut h);
         Some(h.finish())
+    }
+
+    fn parts(&self, excluded: &[String], w: u32, h: u32) -> Option<std::sync::Arc<Vec<f32>>> {
+        let key = (excluded.to_vec(), w, h);
+        if let Some(p) = self.parts.read().unwrap().get(&key) {
+            return Some(p.clone());
+        }
+        let p = std::sync::Arc::new(crate::raster::part_mask(self.mesh?, self.set_index, w, h, excluded));
+        self.parts.write().unwrap().insert(key, p.clone());
+        Some(p)
     }
 
     fn surface(&self, w: u32, h: u32) -> Option<std::sync::Arc<shard_compose::Surface>> {
@@ -748,7 +779,7 @@ pub fn mask_job(
     fn has_strokes(layers: &[Layer]) -> bool {
         fn eff(es: &[Effect]) -> bool {
             es.iter().any(|e| match &e.kind {
-                EffectKind::Paint(a) | EffectKind::Eraser(a) | EffectKind::Smudge(a) => !a.strokes.is_empty(),
+                EffectKind::Paint(a) | EffectKind::Eraser(a) | EffectKind::Smudge(a) => !a.is_blank(),
                 EffectKind::Group { children } => eff(children),
                 _ => false,
             })
@@ -811,7 +842,7 @@ pub fn thumbs_job(
     fn has_strokes(layers: &[Layer]) -> bool {
         fn eff(es: &[Effect]) -> bool {
             es.iter().any(|e| match &e.kind {
-                EffectKind::Paint(a) | EffectKind::Eraser(a) | EffectKind::Smudge(a) => !a.strokes.is_empty(),
+                EffectKind::Paint(a) | EffectKind::Eraser(a) | EffectKind::Smudge(a) => !a.is_blank(),
                 EffectKind::Decal(_) => true,
                 EffectKind::Group { children } => eff(children),
                 _ => false,

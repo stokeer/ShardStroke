@@ -23,8 +23,12 @@ pub mod bake;
 mod new_project;
 mod setup;
 pub mod uv;
+mod smart;
+mod tools;
 
-/// A mask open for painting.
+/// The camera a stroke is painted through: eye, target and field of view (degrees).
+type Eye = (glam::Vec3, glam::Vec3, f32);
+
 /// A stroke being painted on a paint layer: recorded like a mask stroke and stored in the layer at mouse up.
 struct LayerStroke {
     set: usize,
@@ -32,19 +36,19 @@ struct LayerStroke {
     keys: Vec<(f32, f32, f32, f32, f32)>,
     started: std::time::Instant,
     diameter: f32,
-    camera: (glam::Vec3, glam::Vec3),
+    camera: Eye,
 }
 
 /// Does the layer hold painted content (its content ends with a paint or eraser action)?
 fn is_paint_layer(l: &Layer) -> bool {
-    l.kind == LayerKind::Layer && matches!(l.content.last().map(|e| &e.kind), Some(EffectKind::Paint(_) | EffectKind::Eraser(_)))
+    l.kind == LayerKind::Layer && matches!(l.content.last().map(|e| &e.kind), Some(EffectKind::Paint(_) | EffectKind::Eraser(_) | EffectKind::Smudge(_)))
 }
 
 /// The recorded keys of a stroke as stored in the document: view positions (0..1) and the camera.
-fn recorded_stroke(keys: &[(f32, f32, f32, f32, f32)], camera: (glam::Vec3, glam::Vec3), aspect_est: f32, symmetry: bool) -> shard_model::Stroke {
-    let (eye, target) = camera;
+fn recorded_stroke(keys: &[(f32, f32, f32, f32, f32)], camera: Eye, aspect_est: f32, symmetry: bool) -> shard_model::Stroke {
+    let (eye, target, fov) = camera;
     let v = glam::Mat4::look_at_rh(eye, target, glam::Vec3::Y);
-    let p = glam::Mat4::perspective_rh(45f32.to_radians(), 1.0, 0.05, 100.0);
+    let p = glam::Mat4::perspective_rh(fov.to_radians(), 1.0, 0.05, 100.0);
     shard_model::Stroke {
         keys: keys
             .iter()
@@ -63,7 +67,7 @@ fn recorded_stroke(keys: &[(f32, f32, f32, f32, f32)], camera: (glam::Vec3, glam
 
 /// A stroke painted in the 2D view: its keys are texture positions (v up) and there is no camera.
 fn flat_stroke(keys: &[(f32, f32, f32, f32, f32)]) -> shard_model::Stroke {
-    let mut s = recorded_stroke(keys, (glam::Vec3::Z, glam::Vec3::ZERO), 0.0, false);
+    let mut s = recorded_stroke(keys, (glam::Vec3::Z, glam::Vec3::ZERO, 45.0), 0.0, false);
     s.keys = keys.iter().map(|(u, v, _, t, _)| shard_model::StrokeKey { pos: [*u, 1.0 - v], time: *t, kind: 0 }).collect();
     (s.view, s.projection, s.view_type) = ([0.0; 16], [0.0; 16], 0);
     s
@@ -175,6 +179,7 @@ fn new_paint_layer(name: &str) -> Layer {
         }],
         mask: None,
         children: vec![],
+        excluded_parts: Vec::new(),
     }
 }
 
@@ -189,7 +194,7 @@ struct MaskEdit {
     started: std::time::Instant,
     /// World-space diameter of the brush for the stroke in progress.
     diameter: f32,
-    camera: (glam::Vec3, glam::Vec3),
+    camera: Eye,
     last_upload: std::time::Instant,
     dirty: bool,
 }
@@ -416,6 +421,8 @@ pub struct SetStack {
     committed_session: usize,
     /// Number of layers added in this session at the top of `layers`.
     pub session_layers: usize,
+    /// Every picked layer when there are several (`selected` is one of them); stale without it.
+    pub picked: Vec<u64>,
     pub selected: Option<Vec<usize>>,
     pub collapsed: HashSet<Vec<usize>>,
     /// Layers whose effects are listed under them (closed by default).
@@ -430,6 +437,7 @@ impl SetStack {
             committed_session: 0,
             layers,
             session_layers: 0,
+            picked: Vec::new(),
             selected: None,
             collapsed: HashSet::new(),
             content_open: HashSet::new(),
@@ -515,7 +523,7 @@ pub struct AppState {
     /// The `.shard` file of this session (Ctrl+S writes here).
     pub shard_path: Option<std::path::PathBuf>,
     /// Layer copied with Ctrl+C / Ctrl+X.
-    layer_clipboard: Option<Layer>,
+    layer_clipboard: Vec<Layer>,
     /// Layer being renamed in the panel: (path, text).
     renaming: Option<(Vec<usize>, String)>,
     /// Window aspect ratio of the painting session (see `strokes::estimate_aspect`).
@@ -560,6 +568,8 @@ pub struct AppState {
     running_sets: Vec<usize>,
     mesh_extent: Option<(usize, glam::Vec3, f32)>,
     pub uv: uv::UvView,
+    pub tools: tools::ToolState,
+    parts: ((usize, usize), std::sync::Arc<Vec<String>>),
     /// Both views together (the viewport's own controls float over it).
     views: Rect,
     /// Outline of the brush alpha (segments in the unit stamp, -1..1, y up) and the alpha it was traced from.
@@ -983,6 +993,9 @@ impl AppState {
     pub fn new() -> Self {
         let mut st = Self::blank();
         st.config = crate::config::Config::load();
+        if let Some(d) = crate::config::config_dir() {
+            shard_engine::bitmaps::set_kept_resources(d.join("resources"));
+        }
         if let Some(h) = st.config.highlight {
             theme::set_accent(h);
         }
@@ -1015,7 +1028,7 @@ impl AppState {
         Self {
             project_path: None,
             shard_path: None,
-            layer_clipboard: None,
+            layer_clipboard: Vec::new(),
             renaming: None,
             stroke_aspect: 1.0,
             refine_tx,
@@ -1032,6 +1045,8 @@ impl AppState {
             running_sets: Vec::new(),
             mesh_extent: None,
             uv: uv::UvView::default(),
+            tools: tools::ToolState::default(),
+            parts: Default::default(),
             views: Rect::NOTHING,
             brush_outline: None,
             unsupported_noted: None,
@@ -2294,7 +2309,7 @@ impl AppState {
             keys: Vec::new(),
             started: std::time::Instant::now(),
             diameter: 0.02,
-            camera: (glam::Vec3::ZERO, glam::Vec3::ZERO),
+            camera: (glam::Vec3::ZERO, glam::Vec3::ZERO, 45.0),
             last_upload: std::time::Instant::now(),
             dirty: true,
         });
@@ -2333,12 +2348,12 @@ impl AppState {
             }
             Some(h) => {
                 let dist = (h.point - cam.eye()).length();
-                let world_per_px = 2.0 * (45f32.to_radians() * 0.5).tan() * dist / vp.1.max(1.0);
+                let world_per_px = 2.0 * (cam.fov.clamp(5.0, 120.0).to_radians() * 0.5).tan() * dist / vp.1.max(1.0);
                 (2.0 * brush.radius * world_per_px).max(1e-4)
             }
             None => 0.02,
         };
-        let eye_target = (cam.eye(), cam.target);
+        let eye_target = (cam.eye(), cam.target, cam.fov.clamp(5.0, 120.0));
         if self.mask_edit.is_none() {
             let set = self.active();
             self.layer_stroke = self.stacks[set]
@@ -2348,13 +2363,29 @@ impl AppState {
                 .map(|path| LayerStroke { set, path, keys: Vec::new(), started: std::time::Instant::now(), diameter, camera: eye_target });
             let (layer, b, tool) = (self.layer_stroke.is_some(), &self.scene.brush, self.scene.tool);
             self.scene.live_color = !layer || b.color_on || tool == Tool::Eraser;
-            self.scene.live_aux = layer && tool == Tool::Paint && (b.roughness.is_some() || b.metallic.is_some());
-            self.scene.live_height = layer && tool == Tool::Paint && b.height.is_some();
+            self.scene.live_aux = layer && tool != Tool::Eraser && (b.roughness.is_some() || b.metallic.is_some());
+            self.scene.live_height = layer && tool != Tool::Eraser && b.height.is_some();
+            if !self.begin_pull(aspect, ndc) {
+                self.layer_stroke = None;
+                return None;
+            }
             self.begin_stroke();
+            if tool == Tool::PolyFill {
+                self.poly_begin(aspect, ndc);
+                return Some(ndc);
+            }
             return self.paint_move(aspect, vp, ndc, None);
         }
         (self.scene.live_color, self.scene.live_aux, self.scene.live_height) = (true, false, false);
+        if !self.begin_pull(aspect, ndc) {
+            return None;
+        }
+        if self.scene.tool == Tool::PolyFill {
+            self.poly_begin(aspect, ndc);
+            return Some(ndc);
+        }
         let me = self.mask_edit.as_mut().unwrap();
+        me.tex.begin_stroke();
         me.keys.clear();
         me.started = std::time::Instant::now();
         me.diameter = diameter;
@@ -2419,6 +2450,12 @@ impl AppState {
         if self.baking {
             return self.bake_stroke(aspect, vp, ndc, prev);
         }
+        if self.scene.tool == Tool::PolyFill {
+            if prev.is_some() {
+                self.poly_move(aspect, ndc);
+            }
+            return prev;
+        }
         let ndc = if !self.scene.lazy || prev.is_none() {
             self.lazy_pos = Some(ndc);
             ndc
@@ -2462,7 +2499,7 @@ impl AppState {
     /// Mouse up on a paint layer: the stroke joins the layer's last action when the brush is the same (one action
     /// per brush and material, like the reference's stacks), else a new action; the live preview stays until the
     /// composition with the stroke arrives.
-    fn finish_layer_stroke(&mut self, ls: LayerStroke) {
+    fn finish_layer_stroke(&mut self, ls: LayerStroke, pull: Option<shard_model::Pull>) {
         use shard_model::PaintAction;
         if ls.keys.is_empty() {
             return;
@@ -2474,14 +2511,20 @@ impl AppState {
         let color = if eraser { Vec::new() } else { brush_values(&brush) };
         let gen = self.refine_gen.get(ls.set).copied().unwrap_or(0);
         let Some(l) = shard_model::edit::layer_at_mut(&mut self.stacks[ls.set].layers, &ls.path) else { return };
-        let same = |a: &PaintAction| a.brush == mbrush && a.color == color && a.opacity == brush.opacity;
+        let same = |a: &PaintAction| a.hits.is_empty() && a.pull == pull && a.brush == mbrush && a.color == color && a.opacity == brush.opacity;
         let joined = match l.content.last_mut().map(|e| &mut e.kind) {
-            Some(EffectKind::Paint(a)) if !eraser && (a.strokes.is_empty() || same(a)) => {
-                if a.strokes.is_empty() {
+            Some(EffectKind::Paint(a)) if !eraser && pull.is_none() && (a.is_blank() || same(a)) => {
+                if a.is_blank() {
                     a.brush = mbrush.clone();
                     a.color = color.clone();
                     a.opacity = brush.opacity;
                 }
+                let mut v = a.strokes.to_vec();
+                v.push(stroke.clone());
+                a.strokes = v.into();
+                true
+            }
+            Some(EffectKind::Smudge(a)) if pull.is_some() && same(a) => {
                 let mut v = a.strokes.to_vec();
                 v.push(stroke.clone());
                 a.strokes = v.into();
@@ -2496,14 +2539,14 @@ impl AppState {
             _ => false,
         };
         if !joined {
-            let action = PaintAction { brush: mbrush, opacity: brush.opacity, color, strokes: vec![stroke].into(), ..Default::default() };
+            let action = PaintAction { brush: mbrush, opacity: brush.opacity, color, strokes: vec![stroke].into(), pull, ..Default::default() };
             l.content.push(Effect {
                 uid: shard_model::next_uid(),
                 visible: true,
                 channels: ChannelSet(u128::MAX),
                 label: None,
                 blend: vec![],
-                kind: if eraser { EffectKind::Eraser(action) } else { EffectKind::Paint(action) },
+                kind: if eraser { EffectKind::Eraser(action) } else if pull.is_some() { EffectKind::Smudge(action) } else { EffectKind::Paint(action) },
             });
         }
         self.overlay_clear.insert(ls.set, gen);
@@ -2511,7 +2554,10 @@ impl AppState {
     }
 
     /// Mouse up: keep the stroke as a paint effect of the layer's mask and recompose.
-    fn finish_mask_stroke(&mut self) {
+    fn finish_mask_stroke(&mut self, pull: Option<shard_model::Pull>) {
+        if let Some(me) = self.mask_edit.as_mut() {
+            let _ = me.tex.end_stroke();
+        }
         use shard_model::{ChannelSet, PaintAction, Source};
         let (aspect_est, brush, tool) = (self.stroke_aspect, self.scene.brush, self.scene.tool);
         let Some(me) = self.mask_edit.as_mut() else { return };
@@ -2528,9 +2574,10 @@ impl AppState {
             opacity: brush.opacity,
             color: vec![Source::Uniform { channels: ChannelSet(0), color: Some([value; 3]), opacity: 1.0 }],
             strokes: vec![stroke].into(),
+            pull,
             ..Default::default()
         };
-        let kind = if tool == Tool::Eraser { EffectKind::Eraser(action) } else { EffectKind::Paint(action) };
+        let kind = if tool == Tool::Eraser { EffectKind::Eraser(action) } else if pull.is_some() { EffectKind::Smudge(action) } else { EffectKind::Paint(action) };
         let (set, path) = (me.set, me.path.clone());
         me.keys.clear();
         // append to the mask of the layer
@@ -3391,8 +3438,21 @@ impl AppState {
         let b = self.scene.brush;
         let r = b.radius / ctx.pixels_per_point();
         let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("brush_cursor")));
-        if !self.can_paint() {
+        if !self.can_paint() || self.scene.tool == Tool::PolyFill {
             return;
+        }
+        let screen = ctx.screen_rect().size();
+        let ndc = glam::Vec2::new(p.x / screen.x * 2.0 - 1.0, 1.0 - p.y / screen.y * 2.0);
+        let flat = self.flat_at(p, screen);
+        let was = std::mem::replace(&mut self.scene.flat, flat);
+        let mark = self.clone_mark(screen.x / screen.y.max(1.0), ndc);
+        self.scene.flat = was;
+        if let Some(m) = mark {
+            let c = pos2((m.x + 1.0) * 0.5 * screen.x, (1.0 - m.y) * 0.5 * screen.y);
+            for (w, col) in [(3.0, Color32::from_black_alpha(140)), (1.0, theme::accent())] {
+                painter.line_segment([c - vec2(7.0, 0.0), c + vec2(7.0, 0.0)], Stroke::new(w, col));
+                painter.line_segment([c - vec2(0.0, 7.0), c + vec2(0.0, 7.0)], Stroke::new(w, col));
+            }
         }
         let strokes = [Stroke::new(2.5, Color32::from_black_alpha(110)), Stroke::new(1.0, Color32::from_white_alpha(220))];
         // the system pointer is drawn by the hardware ahead of the picture: over the viewport only the outline
@@ -3558,14 +3618,20 @@ impl AppState {
         if self.layer_stroke.is_some() || self.mask_edit.is_some() {
             self.last_stroke_end = self.scene.last_hit.or(self.last_stroke_end);
         }
+        let pull = self.scene.pull.take().map(|p| p.pull);
+        if self.scene.tool == Tool::PolyFill {
+            let _ = self.scene.end_stroke();
+            self.poly_end();
+            return;
+        }
         self.quick_note_brush();
         if self.mask_edit.is_some() {
-            self.finish_mask_stroke();
+            self.finish_mask_stroke(pull);
             return;
         }
         if let Some(ls) = self.layer_stroke.take() {
             let _ = self.scene.end_stroke();
-            self.finish_layer_stroke(ls);
+            self.finish_layer_stroke(ls, pull);
             return;
         }
         if let Some((set, tiles)) = self.scene.end_stroke() {
@@ -3795,6 +3861,11 @@ impl AppState {
             self.insert_shelf_material(&asset.path, at);
             return;
         }
+        if asset.path.extension().is_some_and(|x| x == smart::MATERIAL_EXT || x == smart::MASK_EXT) {
+            self.insert_smart(&asset.path, at);
+            return;
+        }
+        shard_engine::bitmaps::keep_resources_of(&asset.path);
         let d = match shard_model::import::import_file(&asset.path) {
             Ok(d) => d,
             Err(e) => {
@@ -3805,6 +3876,12 @@ impl AppState {
         if d.layers.is_empty() {
             self.status = format!("{} has no layers", asset.name);
             return;
+        }
+        if asset.kind == crate::library::AssetKind::SmartMask {
+            if let Some(m) = d.layers.iter().find_map(|l| l.mask.clone().filter(|m| !m.effects.is_empty())) {
+                self.put_mask(m, &asset.name, at);
+                return;
+            }
         }
         let layer = if d.layers.len() == 1 {
             shard_model::edit::clone_fresh(&d.layers[0])
@@ -4719,7 +4796,7 @@ impl AppState {
 
     // ------------------------------------------------------------ menu
 
-    /// Top bar: the logo, the menus, the MATERIAL / TEXTURE / BAKE mode tabs in the middle, the project name with its
+    /// Top bar: the logo, the menus, the MATERIAL / TEXTURE mode tabs in the middle, the project name with its
     /// save dot on the right (yellow saving, green saved, red the last save failed).
     fn top_bar(&mut self, ui: &mut egui::Ui) {
         let full = ui.max_rect();
@@ -4736,15 +4813,15 @@ impl AppState {
         }
         // mode tabs, centred on the window
         let tw = 86.0;
-        let tabs = Rect::from_center_size(full.center(), vec2(tw * 3.0, 22.0));
+        let tabs = Rect::from_center_size(full.center(), vec2(tw * 2.0, 22.0));
         p.rect_filled(tabs, 0.0, theme::PANEL);
         p.rect_stroke(tabs, 0.0, Stroke::new(1.0, theme::BORDER_STRONG), egui::StrokeKind::Inside);
         // the highlight slides between the modes
-        let current: usize = if self.baking { 2 } else { !self.material as usize };
+        let current = !self.material as usize;
         let at = ui.ctx().animate_value_with_time(ui.id().with("mode_x"), current as f32, theme::anim(0.2));
         p.rect_filled(Rect::from_min_size(tabs.min + vec2(at * tw, 0.0), vec2(tw, 22.0)).shrink(1.0), 0.0, theme::SELECTED);
         let now = ui.input(|i| i.time);
-        for (i, (label, tip)) in [("MATERIAL", "Material mode: the node graph (its engine is not built yet)"), ("TEXTURE", "Texture mode (F9)"), ("BAKE", "Bake mode: mesh maps (F8)")].into_iter().enumerate() {
+        for (i, (label, tip)) in [("MATERIAL", "Material mode: the node graph (its engine is not built yet)"), ("TEXTURE", "Texture mode (F9)")].into_iter().enumerate() {
             let r = Rect::from_min_size(tabs.min + vec2(i as f32 * tw, 0.0), vec2(tw, 22.0));
             let resp = ui.interact(r, ui.id().with(("mode_tab", i)), Sense::click()).on_hover_text(tip);
             let on = ui.ctx().animate_bool_with_time(resp.id, current == i, theme::anim(0.16));
@@ -4754,13 +4831,9 @@ impl AppState {
             theme::glow(&p, dot, theme::accent(), 0.4 * on, 4);
             p.rect_filled(dot, 0.0, w::mix(Color32::TRANSPARENT, theme::accent(), on));
             p.text(r.center() + vec2(7.0 * on, 0.0), Align2::CENTER_CENTER, label, FontId::proportional(10.0), w::mix(theme::TEXT_DIM, theme::TEXT, on.max(hov)));
-            if resp.clicked() && current != i {
-                if i == 2 {
-                    self.open_bake();
-                } else {
-                    self.material = i == 0;
-                    self.baking = false;
-                }
+            if resp.clicked() && (current != i || self.baking) {
+                self.material = i == 0;
+                self.baking = false;
                 self.mode_t = now;
             }
         }
@@ -4979,9 +5052,9 @@ impl AppState {
                 (Icon::Brush, Some(Tool::Paint), "Paint (1)"),
                 (Icon::Eraser, Some(Tool::Eraser), "Eraser (2)"),
                 (Icon::Cube, None, "Projection (3)"),
-                (Icon::PolyFill, None, "Polygon Fill (4)"),
-                (Icon::Smudge, None, "Smudge (5)"),
-                (Icon::Clone, None, "Clone (6)"),
+                (Icon::PolyFill, Some(Tool::PolyFill), "Polygon Fill (4)"),
+                (Icon::Smudge, Some(Tool::Smudge), "Smudge (5)"),
+                (Icon::Clone, Some(Tool::Clone), "Clone (6)"),
                 (Icon::Picker, None, "Material picker (P)"),
             ];
             for (icon, tool, tip) in items {
@@ -5001,7 +5074,7 @@ impl AppState {
             ui.add_space(4.0);
             w::separator(ui);
             ui.add_space(4.0);
-            for (icon, tip) in [(Icon::Select, "Select"), (Icon::Bake, "Bake"), (Icon::Camera, "Camera")] {
+            for (icon, tip) in [(Icon::Select, "Select"), (Icon::Camera, "Camera")] {
                 let (rect, resp) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::hover());
                 w::paint_icon_button(ui, rect, &resp, icon, false, false);
                 resp.on_hover_text(format!("{tip} - not implemented yet"));
@@ -5487,6 +5560,9 @@ impl AppState {
             (Some((PanelKind::Filter, _)), _) => "Properties // Filter",
             (None, Tool::Paint) => "Properties // Paint",
             (None, Tool::Eraser) => "Properties // Eraser",
+            (None, Tool::PolyFill) => "Properties // Polygon fill",
+            (None, Tool::Smudge) => "Properties // Smudge",
+            (None, Tool::Clone) => "Properties // Clone",
         };
         if let Some((kind, iface)) = info {
             if self.props_body(ui, kind, iface) {
@@ -5505,6 +5581,7 @@ impl AppState {
                 }
             });
             ui.add_space(6.0);
+            self.tool_section(ui);
             w::title_row(ui, "BRUSH", true);
             self.brush_sections(ui);
             w::separator(ui);
@@ -6603,6 +6680,9 @@ impl AppState {
         let (name, icon) = match self.scene.tool {
             Tool::Paint => ("PAINT", Icon::Brush),
             Tool::Eraser => ("ERASER", Icon::Eraser),
+            Tool::PolyFill => ("POLYGON", Icon::PolyFill),
+            Tool::Smudge => ("SMUDGE", Icon::Smudge),
+            Tool::Clone => ("CLONE", Icon::Clone),
         };
         let fits = (((room.width() - HEAD - 8.0) / SLOT) as usize).clamp(1, 4);
         let w = HEAD + fits as f32 * SLOT + 6.0;
@@ -6660,6 +6740,7 @@ impl AppState {
         let mut picked: Option<ViewKind> = None;
         let pos = pos2(free.max.x - pill_w - 4.0, free.min.y + 2.0);
         let mut menu_btn = Rect::NOTHING;
+        let mut bake = false;
         let pill = egui::Area::new(egui::Id::new("vp_display")).order(egui::Order::Middle).fade_in(false).fixed_pos(pos).show(ctx, |ui| {
             card(true).show(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -6708,9 +6789,14 @@ impl AppState {
                             }
                         }
                     });
+                    ui.add_space(6.0);
+                    bake = w::icon_button(ui, Icon::Bake, 26.0, false, true).on_hover_text("Bake mesh maps (F8)").clicked();
                 });
             });
         });
+        if bake {
+            self.open_bake();
+        }
         self.display_pill_w = pill.response.rect.width();
         if self.config.show_stats {
             let s = self.stats.shown();
@@ -7311,7 +7397,7 @@ impl AppState {
                 });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if w::icon_button(ui, Icon::Trash, 24.0, false, true).on_hover_text("Delete layer").clicked() {
-                    self.delete_selected();
+                    self.layer_action(LayerAction::Delete);
                 }
                 if w::icon_button(ui, Icon::Folder, 24.0, false, true).on_hover_text("Add group").clicked() {
                     self.layer_action(LayerAction::AddGroup);
@@ -7358,6 +7444,9 @@ impl AppState {
         let mut dropped: Option<(Vec<usize>, Vec<usize>, usize)> = None;
         let mut asset_drop: Option<(usize, Vec<usize>, usize)> = None;
         let mut renaming = self.renaming.take();
+        let picked = self.picked_layers();
+        let parts = self.set_parts();
+        let mut extend: Option<(u64, bool)> = None;
         self.thumbs_wanted = std::time::Instant::now();
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             if self.stacks[a].layers.is_empty() {
@@ -7383,6 +7472,9 @@ impl AppState {
                     drop: &mut dropped,
                     asset_drop: &mut asset_drop,
                     renaming: &mut renaming,
+                    picked: &picked,
+                    extend: &mut extend,
+                    parts: &parts,
                 };
                 layer_rows(ui, &mut self.stacks[a].layers, 0, &mut path, &mut lc);
             }
@@ -7412,10 +7504,19 @@ impl AppState {
         self.renaming = renaming;
         if let Some((from, parent, index)) = dropped {
             let st = &mut self.stacks[a];
-            if let Some(np) = shard_model::edit::move_to(&mut st.layers, &from, &parent, index) {
+            let moved = shard_model::edit::uid_at(&st.layers, &from);
+            if picked.len() > 1 && moved.is_some_and(|u| picked.contains(&u)) {
+                if shard_model::edit::move_all(&mut st.layers, &picked, &parent, index) {
+                    self.pick_layers(picked.clone());
+                    changed = true;
+                }
+            } else if let Some(np) = shard_model::edit::move_to(&mut st.layers, &from, &parent, index) {
                 st.selected = Some(np);
                 changed = true;
             }
+        }
+        if let Some((uid, range)) = extend {
+            self.extend_pick(uid, range);
         }
         if let Some((act, path)) = action {
             self.stacks[a].selected = Some(path);
@@ -7490,38 +7591,56 @@ impl AppState {
             }
             return;
         }
+        let picked = self.picked_layers();
         let st = &mut self.stacks[a];
+        let copies = |st: &SetStack| -> Vec<Layer> { picked.iter().filter_map(|u| ed::layer_at(&st.layers, &ed::path_of_uid(&st.layers, *u)?)).map(ed::clone_fresh).collect() };
+        match act {
+            LayerAction::SmartMaterial | LayerAction::SmartMask => {
+                self.save_smart(act == LayerAction::SmartMask);
+                return;
+            }
+            LayerAction::Copy if !picked.is_empty() => {
+                self.layer_clipboard = copies(st);
+                self.status = if picked.len() == 1 { "Layer copied".into() } else { format!("{} layers copied", picked.len()) };
+                return;
+            }
+            LayerAction::Cut | LayerAction::Delete if !picked.is_empty() => {
+                if act == LayerAction::Cut {
+                    self.layer_clipboard = copies(st);
+                }
+                let above = st.layers.iter().take(st.session_layers).filter(|l| picked.contains(&l.uid)).count();
+                st.session_layers -= above;
+                ed::remove_all(&mut st.layers, &picked);
+                (st.selected, st.picked) = (None, Vec::new());
+                self.mark_recompose();
+                self.mask_reeval = true;
+                return;
+            }
+            LayerAction::Duplicate | LayerAction::Paste => {
+                let mut new = if act == LayerAction::Duplicate { copies(st) } else { self.layer_clipboard.iter().map(ed::clone_fresh).collect() };
+                if new.is_empty() {
+                    self.status = "Nothing to paste".into();
+                    return;
+                }
+                new.iter_mut().for_each(|l| shard_model::penumbra::rekey(l, act == LayerAction::Duplicate));
+                st.selected = picked.first().and_then(|u| ed::path_of_uid(&st.layers, *u)).or(st.selected.take());
+                self.put_layers(new, None);
+                return;
+            }
+            LayerAction::Group if !picked.is_empty() => {
+                if let Some(g) = ed::group_all(&mut st.layers, &picked) {
+                    self.pick_layers(vec![g]);
+                }
+                self.mark_recompose();
+                self.mask_reeval = true;
+                return;
+            }
+            _ => {}
+        }
         let sel = st.selected.clone();
         let mut done = true;
         match (act, sel) {
-            (LayerAction::Duplicate, Some(p)) => st.selected = ed::duplicate(&mut st.layers, &p),
-            (LayerAction::Group, Some(p)) => st.selected = ed::group(&mut st.layers, &p),
             (LayerAction::Ungroup, Some(p)) => st.selected = ed::ungroup(&mut st.layers, &p).or(Some(p)),
-            (LayerAction::Delete, Some(_)) => {
-                self.delete_selected();
-                return;
-            }
-            (LayerAction::Copy, Some(p)) => {
-                self.layer_clipboard = ed::layer_at(&st.layers, &p).map(ed::clone_fresh);
-                self.status = "Layer copied".into();
-                return;
-            }
-            (LayerAction::Cut, Some(p)) => {
-                self.layer_clipboard = ed::remove(&mut st.layers, &p).map(|l| ed::clone_fresh(&l));
-                st.selected = None;
-            }
-            (LayerAction::Paste, sel) => {
-                let Some(l) = self.layer_clipboard.as_ref().map(ed::clone_fresh) else {
-                    self.status = "Nothing to paste".into();
-                    return;
-                };
-                // above the selection, or on top of the stack
-                let (parent, idx) = match sel {
-                    Some(p) => (p[..p.len() - 1].to_vec(), *p.last().unwrap_or(&0)),
-                    None => (Vec::new(), 0),
-                };
-                st.selected = ed::insert(&mut st.layers, &parent, idx, l);
-            }
             (LayerAction::AddGroup, sel) => {
                 let g = ed::new_group("Group", Vec::new());
                 let (parent, idx) = match sel {
@@ -7604,6 +7723,7 @@ impl AppState {
                                 content: vec![effect],
                                 mask: None,
                                 children: vec![],
+                                excluded_parts: Vec::new(),
                             },
                         );
                         st.session_layers += 1;
@@ -7661,42 +7781,75 @@ impl AppState {
             },
             _ => done = false,
         }
-        if done && matches!(act, LayerAction::Duplicate | LayerAction::Paste) {
-            let st = &mut self.stacks[a];
-            if let Some(l) = st.selected.clone().and_then(|p| ed::layer_at_mut(&mut st.layers, &p)) {
-                shard_model::penumbra::rekey(l, act == LayerAction::Duplicate);
-            }
-        }
         if done {
             self.mark_recompose();
             self.mask_reeval = true;
         }
     }
 
-    fn delete_selected(&mut self) {
+    /// The picked layers of the active set, top first, without those inside another picked one.
+    fn picked_layers(&self) -> Vec<u64> {
+        use shard_model::edit as ed;
+        let st = &self.stacks[self.active()];
+        let Some(uid) = st.selected.as_ref().and_then(|p| ed::uid_at(&st.layers, p)) else { return Vec::new() };
+        if st.picked.contains(&uid) { ed::outermost(&st.layers, &st.picked) } else { vec![uid] }
+    }
+
+    fn pick_layers(&mut self, uids: Vec<u64>) {
         let a = self.active();
         let st = &mut self.stacks[a];
-        let Some(path) = st.selected.clone() else { return };
-        if remove_at(&mut st.layers, &path) {
-            if path.len() == 1 && path[0] < st.session_layers {
-                st.session_layers -= 1;
+        st.selected = uids.first().and_then(|u| shard_model::edit::path_of_uid(&st.layers, *u));
+        st.picked = if uids.len() > 1 { uids } else { Vec::new() };
+    }
+
+    /// A click on a layer with Ctrl (adds it to the picked ones or takes it out) or Shift (picks the rows between).
+    fn extend_pick(&mut self, uid: u64, range: bool) {
+        use shard_model::edit as ed;
+        let a = self.active();
+        let st = &self.stacks[a];
+        let Some(first) = st.selected.as_ref().and_then(|p| ed::uid_at(&st.layers, p)) else {
+            self.pick_layers(vec![uid]);
+            return;
+        };
+        let mut now = if st.picked.contains(&first) { st.picked.clone() } else { vec![first] };
+        if range {
+            fn rows(ls: &[Layer], path: &mut Vec<usize>, closed: &HashSet<Vec<usize>>, out: &mut Vec<u64>) {
+                for (i, l) in ls.iter().enumerate() {
+                    path.push(i);
+                    out.push(l.uid);
+                    if !closed.contains(path) {
+                        rows(&l.children, path, closed, out);
+                    }
+                    path.pop();
+                }
             }
-            st.selected = None;
-            self.mark_recompose();
+            let mut all = Vec::new();
+            rows(&st.layers, &mut Vec::new(), &st.collapsed, &mut all);
+            if let (Some(i), Some(k)) = (all.iter().position(|u| *u == first), all.iter().position(|u| *u == uid)) {
+                now = all[i.min(k)..=i.max(k)].to_vec();
+                now.retain(|u| *u != first);
+                now.insert(0, first);
+            }
+        } else if let Some(k) = now.iter().position(|u| *u == uid) {
+            now.remove(k);
+        } else {
+            now.push(uid);
         }
+        self.pick_layers(now);
+    }
+
+    /// Mesh parts of the active set, by name.
+    fn set_parts(&mut self) -> std::sync::Arc<Vec<String>> {
+        let key = (std::sync::Arc::as_ptr(&self.scene.mesh) as usize, self.active());
+        if self.parts.0 != key {
+            let m = &self.scene.mesh;
+            let used: std::collections::BTreeSet<&str> = (0..m.tri_part.len()).filter(|t| m.tri_mat.get(*t).copied() == Some(key.1 as u32)).filter_map(|t| m.part_names.get(m.tri_part[t] as usize)).map(String::as_str).collect();
+            self.parts = (key, std::sync::Arc::new(used.into_iter().map(str::to_string).collect()));
+        }
+        self.parts.1.clone()
     }
 }
 
-fn remove_at(layers: &mut Vec<Layer>, path: &[usize]) -> bool {
-    match path {
-        [i] if *i < layers.len() => {
-            layers.remove(*i);
-            true
-        }
-        [i, rest @ ..] if *i < layers.len() => remove_at(&mut layers[*i].children, rest),
-        _ => false,
-    }
-}
 
 // ---------------------------------------------------------------- small helpers
 
@@ -7828,6 +7981,7 @@ fn new_fill_layer(name: &str, color: [f32; 3]) -> Layer {
         }],
         mask: None,
         children: vec![],
+        excluded_parts: Vec::new(),
     }
 }
 
@@ -7905,6 +8059,10 @@ struct LayerCtx<'a> {
     /// An asset dropped on the stack: (asset, parent, index).
     asset_drop: &'a mut Option<(usize, Vec<usize>, usize)>,
     renaming: &'a mut Option<(Vec<usize>, String)>,
+    picked: &'a [u64],
+    /// Ctrl (false) or Shift (true) + click on a layer.
+    extend: &'a mut Option<(u64, bool)>,
+    parts: &'a [String],
 }
 
 /// Operations on a layer of the stack (context menu and Painter's shortcuts).
@@ -7918,6 +8076,8 @@ pub enum LayerAction {
     Cut,
     Paste,
     AddGroup,
+    SmartMaterial,
+    SmartMask,
     AddMask(bool),
     RemoveMask,
     ToggleMask,
@@ -8661,7 +8821,7 @@ fn effect_label(e: &Effect) -> String {
             .unwrap_or_else(|| "Fill".into()),
         EffectKind::Paint(a) => format!("Paint ({})", a.strokes.len()),
         EffectKind::Eraser(a) => format!("Eraser ({})", a.strokes.len()),
-        EffectKind::Smudge(a) => format!("Smudge ({})", a.strokes.len()),
+        EffectKind::Smudge(a) => format!("{} ({})", if matches!(a.pull, Some(shard_model::Pull::Clone { .. })) { "Clone" } else { "Smudge" }, a.strokes.len()),
         EffectKind::Group { children } => format!("Paint group ({})", children.len()),
         EffectKind::Filter { procedural } => procedural
             .as_ref()
@@ -8784,12 +8944,52 @@ fn lc_changed(flag: &mut bool) {
     *flag = true;
 }
 
+/// "Geometry mask": which mesh parts the layer reaches.
+fn geometry_menu(ui: &mut egui::Ui, l: &mut Layer, lc: &mut LayerCtx) {
+    let parts = lc.parts;
+    let on = parts.iter().filter(|p| !l.excluded_parts.contains(p)).count();
+    let title = if parts.len() < 2 { "Geometry mask".to_string() } else { format!("Geometry mask   {on}/{}", parts.len()) };
+    if parts.len() < 2 {
+        ui.add_enabled(false, egui::Button::new(title)).on_disabled_hover_text("This texture set has a single mesh part");
+        return;
+    }
+    ui.menu_button(title, |ui| {
+        let mut set: Option<Vec<String>> = None;
+        ui.horizontal(|ui| {
+            if ui.button("Include all").clicked() {
+                set = Some(Vec::new());
+            }
+            if ui.button("Exclude all").clicked() {
+                set = Some(parts.to_vec());
+            }
+        });
+        egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+            for p in parts {
+                let mut inside = !l.excluded_parts.contains(p);
+                if ui.checkbox(&mut inside, p).clicked() {
+                    let mut now = l.excluded_parts.clone();
+                    if inside {
+                        now.retain(|x| x != p);
+                    } else {
+                        now.push(p.clone());
+                    }
+                    set = Some(now);
+                }
+            }
+        });
+        if let Some(v) = set {
+            l.excluded_parts = v;
+            lc_changed(lc.changed);
+        }
+    });
+}
+
 fn layer_rows(ui: &mut egui::Ui, layers: &mut [Layer], depth: usize, path: &mut Vec<usize>, lc: &mut LayerCtx) {
     for i in 0..layers.len() {
         path.push(i);
         let is_group = layers[i].kind == LayerKind::Group;
         let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::click_and_drag());
-        let sel = lc.selected.as_ref() == Some(path);
+        let sel = lc.selected.as_ref() == Some(path) || (lc.picked.len() > 1 && lc.picked.contains(&layers[i].uid));
         let p = ui.painter().clone();
         let row = rect.shrink2(vec2(0.0, 1.0));
         // selected: a lighter grey; the picked thumbnail (layer or mask) carries the white outline
@@ -8921,7 +9121,15 @@ fn layer_rows(ui: &mut egui::Ui, layers: &mut [Layer], depth: usize, path: &mut 
                     }
                 }
             });
+            geometry_menu(ui, &mut layers[i], lc);
             ui.add_enabled(false, egui::Button::new("Add anchor point   MISSING"));
+            ui.separator();
+            if ui.button("Create smart material").on_hover_text("The picked layers go to the shelf").clicked() {
+                act = Some(LayerAction::SmartMaterial);
+            }
+            if has_mask && ui.button("Create smart mask").clicked() {
+                act = Some(LayerAction::SmartMask);
+            }
             ui.separator();
             if ui.button("Copy   Ctrl+C").clicked() {
                 act = Some(LayerAction::Copy);
@@ -8944,7 +9152,10 @@ fn layer_rows(ui: &mut egui::Ui, layers: &mut [Layer], depth: usize, path: &mut 
         if resp.double_clicked() {
             *lc.renaming = Some((path.clone(), layers[i].name.clone()));
         }
-        if resp.clicked() {
+        let mods = ui.input(|i| i.modifiers);
+        if resp.clicked() && (mods.command || mods.shift) {
+            *lc.extend = Some((layers[i].uid, mods.shift));
+        } else if resp.clicked() {
             *lc.selected = Some(path.clone());
             // a click on the layer (not on its mask thumbnail) picks the layer itself: its own mask stops being
             // the pick, so the outline moves from the mask to the layer's thumbnail
@@ -9033,6 +9244,11 @@ fn layer_rows(ui: &mut egui::Ui, layers: &mut [Layer], depth: usize, path: &mut 
             ui.ctx().animate_bool_with_time(ui.id().with(("th_sel", path.clone())), sel && !mask_picked && !effect_picked, theme::anim(0.16));
         if layer_line > 0.01 {
             p.rect_stroke(th.expand(1.0), 0.0, Stroke::new(2.0, w::mix(Color32::TRANSPARENT, theme::selection_outline(), layer_line)), egui::StrokeKind::Inside);
+        }
+        if !layers[i].excluded_parts.is_empty() {
+            let r = Rect::from_center_size(th.right_bottom() - vec2(7.0, 7.0), vec2(14.0, 14.0));
+            p.rect_filled(r, 0.0, theme::PANEL_ALT);
+            crate::icons::draw(&p, r.shrink(1.0), Icon::PolyFill, theme::accent());
         }
         x += 42.0;
         if layers[i].mask.as_ref().map(|m| m.explicit || (m.enabled && !m.effects.is_empty())).unwrap_or(false) {
@@ -9927,6 +10143,141 @@ mod tests {
         assert!(mirrored as f32 > 1.8 * plain as f32, "{mirrored} texels mirrored against {plain}");
     }
 
+    /// A stroke is stored with the camera it was painted through, field of view included.
+    #[test]
+    fn strokes_keep_the_field_of_view() {
+        for fov in [25.0f32, 45.0, 80.0] {
+            let mut st = AppState::blank();
+            (st.scene.brush.color, st.scene.brush.radius, st.scene.brush.hardness) = ([1.0, 0.0, 0.0], 20.0, 1.0);
+            st.scene.cam.fov = fov;
+            let (live, iou) = live_and_composed(&mut st, 0.02, -0.25);
+            eprintln!("field of view {fov}: live {live} IoU {iou:.3}");
+            assert!(live > 200 && iou > 0.8, "field of view {fov}: live {live} IoU {iou:.3}");
+        }
+    }
+
+    #[test]
+    fn several_layers_are_picked_and_edited_together() {
+        let mut st = AppState::blank();
+        for _ in 0..4 {
+            st.add_fill_layer();
+        }
+        let names = |st: &AppState| st.stacks[0].layers.iter().map(|l| l.name.clone()).collect::<Vec<_>>();
+        let id = |st: &AppState, i: usize| st.stacks[0].layers[i].uid;
+        let first = names(&st);
+        st.stacks[0].selected = Some(vec![0]);
+        let u = id(&st, 2);
+        st.extend_pick(u, false);
+        assert_eq!(st.picked_layers(), vec![id(&st, 0), u]);
+        st.layer_action(LayerAction::Copy);
+        st.layer_action(LayerAction::Paste);
+        assert_eq!(st.stacks[0].layers.len(), 6);
+        assert_eq!(st.picked_layers().len(), 2, "what was pasted is picked");
+        st.layer_action(LayerAction::Delete);
+        assert_eq!(names(&st), first);
+        st.stacks[0].selected = Some(vec![1]);
+        let u = id(&st, 3);
+        st.extend_pick(u, true);
+        assert_eq!(st.picked_layers().len(), 3, "a range");
+        st.layer_action(LayerAction::Group);
+        assert_eq!(st.stacks[0].layers.len(), 2);
+        assert_eq!(st.stacks[0].layers[1].children.iter().map(|l| l.name.clone()).collect::<Vec<_>>(), first[1..].to_vec());
+        st.stacks[0].selected = Some(vec![0]);
+        assert_eq!(st.picked_layers().len(), 1, "a plain selection forgets the others");
+    }
+
+    /// Saved to the shelf and placed again: fills and masks come back, strokes and part names do not.
+    #[test]
+    fn smart_materials_and_masks_go_through_the_shelf() {
+        let dir = std::env::temp_dir().join(format!("shard_smart_{}", std::process::id()));
+        let mut st = AppState::blank();
+        st.config.libraries = vec![crate::config::Library { name: "t".into(), path: dir.clone(), default: true }];
+        st.bitmaps = Some(crate::bitmaps::ProjectBitmaps::detached(64));
+        st.bake_urls = shard_engine::compose::assignment_records("Other", &[(2, "/curvature Other?version=1".into())]);
+        st.bake_urls.extend(shard_engine::compose::assignment_records(&st.stacks[0].name, &[(2, "/curvature Mine?version=2".into())]));
+        st.add_paint_layer();
+        st.paint_begin(1.0, (800.0, 800.0), glam::Vec2::ZERO);
+        st.end_stroke();
+        st.add_fill_layer();
+        st.layer_action(LayerAction::AddGenerator("cells"));
+        let all = ChannelSet(u128::MAX);
+        let l = &mut st.stacks[0].layers[0];
+        (l.name, l.excluded_parts) = ("Rust".into(), vec!["bolt".into()]);
+        if let EffectKind::Fill(f) = &mut l.content[0].kind {
+            f.sources.push(Source::Bitmap { channels: all, resource: Some("/curvature Other?version=1".into()), opacity: 1.0 });
+        }
+        let u = st.stacks[0].layers[1].uid;
+        st.extend_pick(u, false);
+        st.layer_action(LayerAction::SmartMaterial);
+        st.stacks[0].selected = Some(vec![0]);
+        st.layer_action(LayerAction::SmartMask);
+        let file = |sub: &str, ext: &str| dir.join(sub).join(format!("Rust.{ext}"));
+        st.insert_smart(&file("smart-materials", "shardsmart"), None);
+        assert_eq!(st.stacks[0].layers.len(), 4);
+        let l = &st.stacks[0].layers[0];
+        assert!(l.name == "Rust" && l.excluded_parts.is_empty() && l.mask.as_ref().is_some_and(|m| m.effects.len() == 1));
+        let EffectKind::Fill(f) = &l.content[0].kind else { panic!() };
+        assert!(matches!(f.sources.last(), Some(Source::Bitmap { resource: Some(r), .. }) if r == "/curvature Mine?version=2"), "the set's own map");
+        assert!(is_paint_layer(&st.stacks[0].layers[1]), "still a paint layer");
+        assert!(matches!(&st.stacks[0].layers[1].content[..], [Effect { kind: EffectKind::Paint(a), .. }] if a.strokes.is_empty()), "no strokes of another mesh");
+        st.stacks[0].selected = Some(vec![1]);
+        st.insert_smart(&file("smart-masks", "shardmask"), None);
+        assert!(st.stacks[0].layers[1].mask.as_ref().is_some_and(|m| m.effects.len() == 1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_geometry_mask_keeps_the_layer_off_the_parts() {
+        let mut st = AppState::blank();
+        st.bitmaps = Some(crate::bitmaps::ProjectBitmaps::detached(64));
+        let mut m = (*st.scene.mesh).clone();
+        let half = m.tri_mat.len() / 2;
+        m.tri_part = (0..m.tri_mat.len()).map(|t| (t >= half) as u32).collect();
+        m.part_names = vec!["top".into(), "bottom".into()];
+        st.scene.mesh = std::sync::Arc::new(m);
+        assert_eq!(st.set_parts().len(), 2);
+        st.scene.brush.color = [1.0; 3];
+        st.add_fill_layer();
+        st.scene.brush.color = [0.0; 3];
+        st.add_fill_layer();
+        st.stacks[0].layers[0].excluded_parts = vec!["bottom".into()];
+        let c = st.approx_compose(0, &[0], 128);
+        let at = |y: u32| c.channels[&0].pixel(64, y)[0];
+        assert!(at(20) < 0.01 && at(108) > 0.99, "top {} bottom {}", at(20), at(108));
+        assert!(has_procedural_source(&st.stacks[0].layers), "never shown as one flat colour");
+    }
+
+    /// A layer saved from one project keeps its procedural in a project that never had it.
+    #[test]
+    fn a_smart_material_carries_its_resources() {
+        let spp = std::env::var("SHARD_CORPUS").map(|d| std::path::PathBuf::from(d).join("board.spp")).unwrap_or_default();
+        if !spp.exists() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("shard_carry_{}", std::process::id()));
+        let mut a = AppState::new();
+        a.config.libraries = vec![crate::config::Library { name: "t".into(), path: dir.clone(), default: true }];
+        a.open_document(&spp);
+        let set = a.active();
+        let p = a.find_layer_path("Fill layer 1").unwrap();
+        a.stacks[set].selected = Some(p);
+        a.layer_action(LayerAction::SmartMaterial);
+        assert!(a.status.starts_with("Saved") && !a.status.contains("not found"), "{}", a.status);
+        let mut b = AppState::blank();
+        b.bitmaps = Some(crate::bitmaps::ProjectBitmaps::detached(1024));
+        b.insert_smart(&dir.join("smart-materials").join("Fill layer 1.shardsmart"), None);
+        let m = b.stacks[0].layers[0].mask.as_ref().unwrap();
+        let r = m.effects.iter().find_map(|e| match &e.kind {
+            EffectKind::Fill(f) => f.sources.iter().find_map(|s| match s {
+                Source::Procedural { procedural, .. } => procedural.resource.clone(),
+                _ => None,
+            }),
+            _ => None,
+        });
+        assert!(b.bitmaps.as_ref().unwrap().sbsar_bytes(&r.unwrap()).is_some_and(|x| x.len() > 1000));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Lazy mouse (D): the brush trails the pointer by the distance, so a pointer shaking within it does not
     /// move the brush; a straight line (Shift + click) starts where the last stroke ended.
     #[test]
@@ -9998,6 +10349,181 @@ mod tests {
             let iou = both as f32 / (live + composed - both).max(1) as f32;
             eprintln!("2D pressure {pressure} zoom {zoom}: live {live} composed {composed} IoU {iou:.3}");
             assert!(live > 500 && iou > 0.93, "live {live} composed {composed} IoU {iou:.3}");
+        }
+    }
+
+    /// Red paint on a grey model, shown live as composed, under a new paint layer. Returns the picture.
+    fn red_backdrop(flat: bool) -> (AppState, shard_compose::Image) {
+        let mut st = AppState::blank();
+        st.add_paint_layer();
+        (st.scene.brush.color, st.scene.brush.radius, st.scene.brush.hardness, st.scene.brush.flow) = ([1.0, 0.0, 0.0], 40.0, 1.0, 1.0);
+        if flat {
+            st.scene.flat = Some(crate::scene::Flat { min: glam::Vec2::splat(-0.9), max: glam::Vec2::splat(0.9) });
+        }
+        pull_drag(&mut st, glam::Vec2::new(-0.2, 0.05), glam::Vec2::new(-0.05, 0.05));
+        let w = st.scene.texs[0].w;
+        let before = st.approx_compose(0, &[0], w).channels.remove(&0).unwrap();
+        st.scene.texs[0].clear_paint();
+        st.scene.texs[0].set_base_image(before.w, before.h, before.n, &before.data);
+        st.add_paint_layer();
+        (st.scene.brush.color, st.scene.brush.radius) = ([0.0, 0.0, 1.0], 25.0);
+        (st, before)
+    }
+
+    fn pull_drag(st: &mut AppState, a: glam::Vec2, b: glam::Vec2) {
+        let (vp, aspect) = ((800.0, 800.0), 1.0);
+        let mut prev = st.paint_begin(aspect, vp, a);
+        for i in 1..=20 {
+            prev = st.paint_move(aspect, vp, a + (b - a) * (i as f32 / 20.0), prev);
+        }
+        st.end_stroke();
+    }
+
+    /// Texels the live picture changed, their overlap with those the composed one changed, and the mean colour
+    /// difference between the two over both.
+    fn pull_agreement(st: &AppState, before: &shard_compose::Image) -> (usize, f32, f32) {
+        let t = &st.scene.texs[0];
+        let after = &st.approx_compose(0, &[0], t.w).channels[&0];
+        let (mut live, mut both, mut any, mut diff) = (0usize, 0usize, 0usize, 0.0f32);
+        for i in 0..(t.w * t.h) as usize {
+            let l = t.composite(i as u32 % t.w, i as u32 / t.w);
+            let px = |img: &shard_compose::Image| [0, 1, 2].map(|c| img.data[i * img.n + c.min(img.n - 1)]);
+            let (b, c) = (px(before), px(after));
+            let far = |a: [f32; 3], b: [f32; 3]| (0..3).map(|k| (a[k] - b[k]).abs()).fold(0.0, f32::max);
+            let (dl, dc) = (far(l, b) > 0.15, far(c, b) > 0.15);
+            live += dl as usize;
+            both += (dl && dc) as usize;
+            if dl || dc {
+                any += 1;
+                diff += far(l, c);
+            }
+        }
+        (live, both as f32 / any.max(1) as f32, diff / any.max(1) as f32)
+    }
+
+    /// Cost of the tools on a real project: SHARD_TOOL_PROJECT=<file>.
+    #[test]
+    #[ignore]
+    fn tool_timing_on_a_project() {
+        let Ok(file) = std::env::var("SHARD_TOOL_PROJECT") else { return };
+        for tool in [Tool::Paint, Tool::Clone, Tool::Smudge, Tool::PolyFill] {
+            let mut st = AppState::blank();
+            st.open_document(&PathBuf::from(&file));
+            st.wait_jobs();
+            let v = glam::Vec2::new;
+            let grid = (-8..=8).flat_map(|y| (-8..=8).map(move |x| v(x as f32 * 0.05, y as f32 * 0.05)));
+            let hits: Vec<_> = grid.filter_map(|p| { let (o, d) = st.scene.cam.ray(1.0, p); st.scene.hit(o, d).map(|h| (p, h.tri)) }).collect();
+            let (at, tri) = *hits.iter().min_by(|a, b| a.0.length().total_cmp(&b.0.length())).expect("the mesh is in view");
+            st.scene.active_set = st.scene.mesh.tri_mat[tri as usize] as usize;
+            st.add_paint_layer();
+            (st.scene.tool, st.scene.brush.radius) = (tool, 30.0);
+            st.set_clone_source(1.0, at + v(0.05, 0.0));
+            let t = std::time::Instant::now();
+            let mut prev = st.paint_begin(1.0, (900.0, 900.0), at);
+            let begin = t.elapsed();
+            let mut moves = Vec::new();
+            for i in 1..=40 {
+                let t = std::time::Instant::now();
+                prev = st.paint_move(1.0, (900.0, 900.0), at + v(0.1, 0.05) * (i as f32 / 40.0), prev);
+                moves.push(t.elapsed().as_secs_f32() * 1000.0);
+            }
+            st.end_stroke();
+            let (first, worst) = (moves[0], moves[1..].iter().cloned().fold(0.0, f32::max));
+            let mean = moves[1..].iter().sum::<f32>() / 39.0;
+            let t = std::time::Instant::now();
+            let _ = st.approx_compose(st.active(), &[0, 7, 13], 1024);
+            eprintln!("{tool:?}: texture {} begin {begin:?} first move {first:.1} ms mean {mean:.1} ms worst {worst:.1} ms compose 1K {:?}", st.scene.texs[st.active()].w, t.elapsed());
+        }
+    }
+
+    #[test]
+    fn clone_and_smudge_compose_as_they_were_painted() {
+        for flat in [false, true] {
+            let v = glam::Vec2::new;
+            let (mut st, before) = red_backdrop(flat);
+            st.scene.tool = Tool::Clone;
+            pull_drag(&mut st, v(0.1, 0.05), v(0.25, 0.05));
+            assert!(st.stacks[0].layers[0].content.iter().all(|e| !matches!(e.kind, EffectKind::Smudge(_))), "no source yet");
+            st.set_clone_source(1.0, v(-0.2, 0.05));
+            pull_drag(&mut st, v(0.1, 0.05), v(0.25, 0.05));
+            let Some(EffectKind::Smudge(a)) = st.stacks[0].layers[0].content.last().map(|e| &e.kind) else { panic!("clone recorded") };
+            assert!(matches!(a.pull, Some(shard_model::Pull::Clone { .. })) && a.strokes.len() == 1);
+            let (live, iou, diff) = pull_agreement(&st, &before);
+            eprintln!("clone flat {flat}: live {live} IoU {iou:.3} difference {diff:.3}");
+            assert!(live > 300 && iou > 0.85 && diff < 0.08, "clone flat {flat}: live {live} IoU {iou:.3} difference {diff:.3}");
+
+            let (mut st, before) = red_backdrop(flat);
+            st.scene.tool = Tool::Smudge;
+            st.scene.brush.flow = 0.9;
+            pull_drag(&mut st, v(-0.08, 0.05), v(0.2, 0.05));
+            let (live, iou, diff) = pull_agreement(&st, &before);
+            eprintln!("smudge flat {flat}: live {live} IoU {iou:.3} difference {diff:.3}");
+            assert!(live > 300 && iou > 0.85 && diff < 0.08, "smudge flat {flat}: live {live} IoU {iou:.3} difference {diff:.3}");
+        }
+    }
+
+    #[test]
+    fn polygon_fill_composes_as_it_was_clicked() {
+        for flat in [false, true] {
+            let mut live_of = Vec::new();
+            for granularity in [0, 2, 3] {
+                let (mut st, before) = red_backdrop(flat);
+                st.scene.tool = Tool::PolyFill;
+                st.tools.granularity = granularity;
+                let at = glam::Vec2::new(0.11, 0.07);
+                st.paint_begin(1.0, (800.0, 800.0), at);
+                st.end_stroke();
+                let Some(EffectKind::Paint(a)) = st.stacks[0].layers[0].content.last().map(|e| &e.kind) else { panic!() };
+                assert_eq!((a.hits.len(), a.strokes.len()), (1, 0));
+                let (live, iou, diff) = pull_agreement(&st, &before);
+                eprintln!("polygon {granularity} flat {flat}: live {live} IoU {iou:.3} difference {diff:.3}");
+                assert!(live > 20 && iou > 0.98 && diff < 0.02, "polygon {granularity} flat {flat}: live {live} IoU {iou:.3} difference {diff:.3}");
+                live_of.push(live);
+            }
+            assert!(live_of[0] < live_of[2], "a triangle is smaller than its island: {live_of:?}");
+        }
+    }
+
+    /// On a mask the tools show as they compose: a click hides an island, a smudge moves the edge.
+    #[test]
+    fn mask_tools_compose_as_they_were_painted() {
+        let reopen = |st: &mut AppState| {
+            let path = st.stacks[0].selected.clone().unwrap();
+            if st.mask_edit.is_some() {
+                st.toggle_mask_preview(path.clone());
+            }
+            st.mask_cache.clear();
+            st.toggle_mask_preview(path);
+            st.wait_jobs();
+        };
+        for tool in [Tool::PolyFill, Tool::Smudge, Tool::Clone] {
+            let mut st = AppState::blank();
+            st.add_fill_layer();
+            st.layer_action(LayerAction::AddMask(false));
+            reopen(&mut st);
+            (st.scene.brush.color, st.scene.brush.radius, st.scene.brush.hardness, st.scene.brush.flow) = ([1.0; 3], 40.0, 1.0, 1.0);
+            let v = glam::Vec2::new;
+            pull_drag(&mut st, v(-0.2, 0.05), v(-0.05, 0.05));
+            reopen(&mut st);
+            st.scene.tool = tool;
+            st.set_clone_source(1.0, v(-0.2, 0.05));
+            pull_drag(&mut st, v(-0.08, 0.05), v(0.2, 0.05));
+            let me = st.mask_edit.as_ref().unwrap();
+            let (w, h) = (me.tex.w, me.tex.h);
+            let live: Vec<f32> = (0..w * h).map(|i| me.tex.composite(i % w, i / w)[0]).collect();
+            reopen(&mut st);
+            let me = st.mask_edit.as_ref().unwrap();
+            let (mut on, mut diff) = (0usize, 0.0f32);
+            for (i, l) in live.iter().enumerate() {
+                let c = me.tex.composite(i as u32 % w, i as u32 / w)[0];
+                if *l > 0.1 || c > 0.1 {
+                    on += 1;
+                    diff += (l - c).abs();
+                }
+            }
+            let diff = diff / on.max(1) as f32;
+            eprintln!("mask {tool:?}: {on} texels, difference {diff:.3}");
+            assert!(on > 300 && diff < 0.08, "mask {tool:?}: {on} texels, difference {diff:.3}");
         }
     }
 
@@ -10369,6 +10895,7 @@ fn has_procedural_source(layers: &[Layer]) -> bool {
     layers.iter().any(|l| {
         l.content.iter().any(|e| matches!(&e.kind, EffectKind::Fill(f) if f.sources.iter().any(|s| matches!(s, shard_model::Source::Procedural { .. }))))
             || placed(&l.content)
+            || !l.excluded_parts.is_empty()
             || l.mask.as_ref().is_some_and(|m| placed(&m.effects))
             || has_procedural_source(&l.children)
     })

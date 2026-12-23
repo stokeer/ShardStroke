@@ -287,6 +287,8 @@ fn install_fonts(ctx: &egui::Context) {
     title.extend(fonts.families[&FontFamily::Proportional].iter().cloned());
     fonts.families.insert(FontFamily::Name("title".into()), title);
     fonts.families.insert(FontFamily::Name("semibold".into()), semi);
+    fonts.font_data.insert("icons".into(), font(include_bytes!("../assets/fonts/icons.ttf")));
+    fonts.families.insert(FontFamily::Name("icons".into()), vec!["icons".into()]);
     ctx.set_fonts(fonts);
 }
 

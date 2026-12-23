@@ -8,6 +8,9 @@
 pub enum Tool {
     Paint,
     Eraser,
+    PolyFill,
+    Smudge,
+    Clone,
 }
 
 #[derive(Clone, Copy)]
@@ -545,6 +548,25 @@ impl PaintTexture {
         [px[0], px[1], px[2]].map(|v| v as f32 / 255.0)
     }
 
+    pub fn composite(&self, x: u32, y: u32) -> [f32; 3] {
+        let i = ((y * self.w + x) * 4) as usize;
+        let (a, b) = (self.paint[i + 3] as f32 / 255.0, self.base_at(x, y));
+        [0, 1, 2].map(|c| (b[c] as f32 + (self.paint[i + c] as f32 - b[c] as f32) * a) / 255.0)
+    }
+
+    /// [`Self::composite`] as it was before the stroke in progress.
+    pub fn composite_before(&self, x: u32, y: u32) -> [f32; 3] {
+        let (tx, ty) = (x / TILE, y / TILE);
+        let touched = self.recording && self.tile_seen[(ty * self.tiles_x() + tx) as usize];
+        let Some(t) = touched.then(|| self.saved.iter().find(|t| (t.tx, t.ty) == (tx, ty))).flatten() else {
+            return self.composite(x, y);
+        };
+        let row = ((tx + 1) * TILE).min(self.w) - tx * TILE;
+        let i = (((y - ty * TILE) * row + x - tx * TILE) * 4) as usize;
+        let (a, b) = (t.data[i + 3] as f32 / 255.0, self.base_at(x, y));
+        [0, 1, 2].map(|c| (b[c] as f32 + (t.data[i + c] as f32 - b[c] as f32) * a) / 255.0)
+    }
+
     pub fn resolve_full(&self) -> Vec<u8> {
         self.resolve_rect(Rect4 { x0: 0, y0: 0, x1: self.w, y1: self.h })
     }
@@ -564,7 +586,7 @@ impl PaintTexture {
         let a_dst = self.paint[i + 3] as f32 / 255.0;
         match tool {
             Tool::Eraser => self.paint[i + 3] = to8(a_dst * (1.0 - a_src)),
-            Tool::Paint => {
+            _ => {
                 let a_out = a_src + a_dst * (1.0 - a_src);
                 if a_out > 0.0 {
                     for c in 0..3 {

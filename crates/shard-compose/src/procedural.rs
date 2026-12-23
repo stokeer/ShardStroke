@@ -40,6 +40,11 @@ pub trait MeshMaps: Sync {
         None
     }
 
+    /// 1 where the surface belongs to a mesh part not named in `excluded`, else 0. `None` without a mesh.
+    fn parts(&self, _excluded: &[String], _w: u32, _h: u32) -> Option<Arc<Vec<f32>>> {
+        None
+    }
+
     /// Identity of everything this provider's results depend on (project, texture set, mesh, renderer on or
     /// off, resolution class). Evaluated masks are kept between compositions under it; `None` = do not keep.
     fn cache_token(&self) -> Option<u64> {

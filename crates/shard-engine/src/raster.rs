@@ -152,6 +152,18 @@ pub fn surface(mesh: &Mesh, set: usize, w: u32, h: u32) -> shard_compose::Surfac
     shard_compose::Surface { w, h, pos, nrm, covered: cov, lo, hi }
 }
 
+/// 1 on the texels of the parts not named in `excluded`; the borders of the islands grow outwards with them.
+pub fn part_mask(mesh: &Mesh, set: usize, w: u32, h: u32, excluded: &[String]) -> Vec<f32> {
+    let out: Vec<u32> = (0..mesh.indices.len() / 3)
+        .map(|t| mesh.tri_part.get(t).and_then(|p| mesh.part_names.get(*p as usize)).is_some_and(|n| excluded.contains(n)) as u32)
+        .collect();
+    let map = tri_map(mesh, set, w, h, &out);
+    let cov: Vec<bool> = map.iter().map(|v| *v >= 0).collect();
+    let mut m: Vec<f32> = map.iter().map(|v| if *v == 0 { 1.0 } else { 0.0 }).collect();
+    dilate_f32(&mut m, 1, &cov, w, h, 16);
+    m
+}
+
 /// The mesh's own world space normal, or tangent, per texel (0..1 encoded). Tangents the file does not carry follow
 /// the U direction of the triangles.
 pub fn frame_map(mesh: &Mesh, set: usize, w: u32, h: u32, tangent: bool) -> shard_compose::Image {

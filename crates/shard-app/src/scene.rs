@@ -69,6 +69,42 @@ impl Flat {
     }
 }
 
+/// A clone or smudge stroke being painted.
+pub struct LivePull {
+    pub pull: shard_model::Pull,
+    /// Projection and view the stroke is recorded with.
+    pub view: Mat4,
+    /// Clone: the shading map before the stroke.
+    pub aux: Option<Vec<u8>>,
+    /// Clone: colour, roughness and metallic that the texels met so far take from the source.
+    pub seen: std::collections::HashMap<u32, Option<([f32; 3], [f32; 2])>>,
+    /// Smudge: the last stamp, and the pixels moved since.
+    pub last: Vec2,
+    pub rest: f32,
+}
+
+impl LivePull {
+    /// Colour, roughness and metallic the texel `i` at `pos` gets from the clone's source.
+    fn cloned(&mut self, look: &shard_engine::pull::Look, tex: &PaintTexture, x: u32, y: u32, pos: Option<Vec3>) -> Option<([f32; 3], [f32; 2])> {
+        let shard_model::Pull::Clone { offset } = self.pull else { return None };
+        let offset = Vec2::from(offset);
+        let size = Vec2::new(tex.w as f32, tex.h as f32);
+        let aux = &self.aux;
+        *self.seen.entry(y * tex.w + x).or_insert_with(|| {
+            let uv = match pos {
+                Some(p) => Vec2::from(look.source(p, offset)?),
+                None => (Vec2::new(x as f32, y as f32) + 0.5) / size - offset,
+            };
+            if !(uv.cmpge(Vec2::ZERO).all() && uv.cmplt(Vec2::ONE).all()) {
+                return None;
+            }
+            let (sx, sy) = ((uv.x * size.x) as u32, (uv.y * size.y) as u32);
+            let k = ((sy * tex.w + sx) * 4) as usize;
+            Some((tex.composite_before(sx, sy), aux.as_ref().map_or([0.5, 0.0], |a| [a[k + 1], a[k + 2]].map(|v| v as f32 / 255.0))))
+        })
+    }
+}
+
 pub struct Scene {
     /// Shared with the background compositions (a job takes a reference, not a copy of the mesh).
     pub mesh: std::sync::Arc<Mesh>,
@@ -106,6 +142,7 @@ pub struct Scene {
     /// Set while a stroke is painted in the 2D view: stamps go straight to the texture.
     pub flat: Option<Flat>,
     pub last_flat: Option<Vec2>,
+    pub pull: Option<LivePull>,
     /// Surface point under the last stamp (where a Shift + click straight line starts).
     pub last_hit: Option<Vec3>,
     /// The brush's alpha image for the live preview, and the brush alpha it was made for.
@@ -165,6 +202,7 @@ impl Scene {
             lazy_distance: 25.0,
             flat: None,
             last_flat: None,
+            pull: None,
             last_hit: None,
             alpha_img: None,
         }
@@ -276,7 +314,93 @@ impl Scene {
     /// the viewport). The brush is a sphere in 3D space whose screen size is `brush.radius` pixels,
     /// so the footprint on the surface is undistorted regardless of the UV layout.
     /// `vp_px` is the viewport size in pixels. Returns the new "previous" position.
+    /// A window position as strokes are recorded: square NDC without the shift that centres the scene, or the
+    /// texture position in the 2D view.
+    pub fn stroke_ndc(&self, aspect: f32, ndc: Vec2) -> Vec2 {
+        match self.flat {
+            Some(f) => f.uv(ndc),
+            None => (ndc - self.cam.center) * Vec2::new(aspect, 1.0),
+        }
+    }
+
+    /// Drag the picture along with the brush up to `ndc`, a stamp every `spacing`.
+    fn smudge_to(&mut self, mut p: LivePull, aspect: f32, vp_px: (f32, f32), prev: Vec2, ndc: Vec2) -> LivePull {
+        use shard_engine::pull::{drag_flat, Look};
+        let b = self.brush;
+        let set = self.active_set;
+        let mesh = self.mesh.clone();
+        let look = Look::new(&mesh, set, p.view);
+        let px = Vec2::new(vp_px.0, vp_px.1) * 0.5;
+        let (len, step) = (((ndc - prev) * px).length(), (2.0 * b.radius * (b.spacing / 100.0).max(0.02)).max(0.5));
+        let press = |on: bool, min: f32, v: f32| if on { min + (1.0 - min) * v } else { 1.0 };
+        let mut d = step - p.rest;
+        while d <= len {
+            let at_win = prev + (ndc - prev) * (d / len);
+            let at = self.stroke_ndc(aspect, at_win);
+            let r = b.radius * press(b.pressure_size, b.size_min, self.pressure);
+            let flow = b.flow * b.opacity * press(b.pressure_flow, b.flow_min, self.pressure);
+            let Some(t) = self.texs.get_mut(set) else { break };
+            let (w, h) = (t.w, t.h);
+            let batch = match self.flat {
+                Some(f) => {
+                    self.last_flat = Some(at);
+                    drag_flat(p.last, at, r / ((f.max.x - f.min.x) * px.x).max(1.0), b.hardness, flow, w, h)
+                }
+                None => match look.hit(at) {
+                    Some(hit) => {
+                        self.last_hit = Some(hit.point);
+                        let per_px = 2.0 * (self.cam.fov.clamp(5.0, 120.0).to_radians() * 0.5).tan() * (hit.point - self.cam.eye()).length() / vp_px.1.max(1.0);
+                        look.drag(p.last, at, 2.0 * r * per_px, b.hardness, flow, w, h)
+                    }
+                    None => Vec::new(),
+                },
+            };
+            let read: Vec<([f32; 3], [f32; 2])> = batch
+                .iter()
+                .map(|q| {
+                    let (x, y) = (q.uv[0] * w as f32 - 0.5, q.uv[1] * h as f32 - 0.5);
+                    let (fx, fy) = (x - x.floor(), y - y.floor());
+                    let mut out = ([0.0f32; 3], [0.0f32; 2]);
+                    for (dx, dy, k) in [(0, 0, (1.0 - fx) * (1.0 - fy)), (1, 0, fx * (1.0 - fy)), (0, 1, (1.0 - fx) * fy), (1, 1, fx * fy)] {
+                        let (sx, sy) = ((x.floor() as i64 + dx).clamp(0, w as i64 - 1) as u32, (y.floor() as i64 + dy).clamp(0, h as i64 - 1) as u32);
+                        t.composite(sx, sy).iter().zip(&mut out.0).for_each(|(v, o)| *o += v * k);
+                        if let (true, Some(a)) = (self.live_aux, &t.aux) {
+                            let i = ((sy * w + sx) * 4) as usize;
+                            out.1[0] += a.data[i + 1] as f32 / 255.0 * k;
+                            out.1[1] += a.data[i + 2] as f32 / 255.0 * k;
+                        }
+                    }
+                    out
+                })
+                .collect();
+            let (mut lo, mut hi) = ((w, h), (0, 0));
+            for (q, (rgb, rm)) in batch.iter().zip(&read) {
+                let (x, y) = (q.texel % w, q.texel / w);
+                (lo, hi) = ((lo.0.min(x), lo.1.min(y)), (hi.0.max(x + 1), hi.1.max(y + 1)));
+                if self.live_color {
+                    t.blend_texel(x, y, q.a, *rgb, Tool::Paint);
+                }
+                if self.live_aux {
+                    t.blend_aux(x, y, q.a, b.roughness.map(|_| rm[0]), b.metallic.map(|_| rm[1]));
+                }
+            }
+            if hi.0 > lo.0 {
+                t.touch(lo.0, lo.1, hi.0, hi.1);
+            }
+            p.last = at;
+            d += step;
+        }
+        p.rest = len - (d - step);
+        p
+    }
+
     pub fn paint_stroke(&mut self, aspect: f32, vp_px: (f32, f32), ndc: Vec2, prev: Option<Vec2>) -> Option<Vec2> {
+        if self.pull.as_ref().is_some_and(|p| p.pull == shard_model::Pull::Smudge) {
+            if let (Some(prev), Some(p)) = (prev, self.pull.take()) {
+                self.pull = Some(self.smudge_to(p, aspect, vp_px, prev, ndc));
+            }
+            return Some(ndc);
+        }
         let diam_ndc = 2.0 * self.brush.radius / (vp_px.1 * 0.5).max(1.0);
         let step = (diam_ndc * self.brush.spacing / 100.0).max(1e-4);
         let mut pts = Vec::new();
@@ -343,7 +467,7 @@ impl Scene {
         let r = (self.brush.radius * size * world_per_px).max(1e-5);
         self.last_hit = Some(hit.point);
         self.stamp_surface(hit.point, r, d, flow, angle, false);
-        if self.symmetry {
+        if self.symmetry && self.pull.is_none() {
             let m = Vec3::new(-1.0, 1.0, 1.0);
             self.stamp_surface(hit.point * m, r, d * m, flow, angle, true);
         }
@@ -366,6 +490,8 @@ impl Scene {
     fn stamp_flat(&mut self, uv: Vec2, r: f32, flow: f32, angle: f32) {
         let (brush, tool, alpha) = (self.brush, self.tool, self.preview_alpha());
         let (live_color, live_aux, live_height) = (self.live_color, self.live_aux, self.live_height);
+        let mesh = self.mesh.clone();
+        let look = shard_engine::pull::Look::new(&mesh, self.active_set, Mat4::IDENTITY);
         let Some(t) = self.texs.get_mut(self.active_set) else { return };
         let (w, h) = (t.w as f32, t.h as f32);
         let (c, r) = (uv * Vec2::new(w, h), (r * w).max(0.75));
@@ -391,13 +517,18 @@ impl Scene {
                     continue;
                 }
                 let (x, y) = (x as u32, y as u32);
+                let (mut color, mut rough, mut metal) = (brush.color, brush.roughness, brush.metallic);
+                if let Some(p) = self.pull.as_mut() {
+                    let Some((c, rm)) = p.cloned(&look, t, x, y, None) else { continue };
+                    (color, rough, metal) = (c, rough.map(|_| rm[0]), metal.map(|_| rm[1]));
+                }
                 if live_color {
-                    t.blend_texel(x, y, a, brush.color, tool);
+                    t.blend_texel(x, y, a, color, tool);
                 }
                 if live_aux {
-                    t.blend_aux(x, y, a, brush.roughness, brush.metallic);
+                    t.blend_aux(x, y, a, rough, metal);
                 }
-                if let (true, Some(v)) = (live_height, brush.height) {
+                if let (true, Some(v), None) = (live_height, brush.height, &self.pull) {
                     t.blend_height(x, y, a, v);
                 }
             }
@@ -418,6 +549,9 @@ impl Scene {
         let r2 = reach * reach;
         // dirty rectangle per texture set
         let mut bbs: Vec<(u32, u32, u32, u32)> = vec![(u32::MAX, u32::MAX, 0, 0); self.texs.len()];
+        let mut pull = self.pull.take();
+        let mesh = self.mesh.clone();
+        let look = shard_engine::pull::Look::new(&mesh, self.active_set, pull.as_ref().map_or(Mat4::IDENTITY, |p| p.view));
         let mut tris = Vec::new();
         self.mesh.query_sphere(centre, reach, |t| tris.push(t));
         let verts = &self.mesh.vertices;
@@ -476,13 +610,18 @@ impl Scene {
                     if a <= 0.0 {
                         continue;
                     }
+                    let (mut color, mut rough, mut metal) = (brush.color, brush.roughness, brush.metallic);
+                    if let Some(p) = pull.as_mut() {
+                        let Some((c, rm)) = p.cloned(&look, &self.texs[set], x as u32, y as u32, Some(pos)) else { continue };
+                        (color, rough, metal) = (c, rough.map(|_| rm[0]), metal.map(|_| rm[1]));
+                    }
                     if self.live_color {
-                        self.texs[set].blend_texel(x as u32, y as u32, a.clamp(0.0, 1.0), brush.color, tool);
+                        self.texs[set].blend_texel(x as u32, y as u32, a.clamp(0.0, 1.0), color, tool);
                     }
                     if self.live_aux {
-                        self.texs[set].blend_aux(x as u32, y as u32, a.clamp(0.0, 1.0), brush.roughness, brush.metallic);
+                        self.texs[set].blend_aux(x as u32, y as u32, a.clamp(0.0, 1.0), rough, metal);
                     }
-                    if let (true, Some(v)) = (self.live_height, brush.height) {
+                    if let (true, Some(v), None) = (self.live_height, brush.height, &pull) {
                         self.texs[set].blend_height(x as u32, y as u32, a.clamp(0.0, 1.0), v);
                     }
                     let bb = &mut bbs[set];
@@ -493,6 +632,7 @@ impl Scene {
                 }
             }
         }
+        self.pull = pull;
         for (set, bb) in bbs.iter().enumerate() {
             if bb.2 > bb.0 && bb.3 > bb.1 {
                 self.texs[set].touch(bb.0, bb.1, bb.2, bb.3);

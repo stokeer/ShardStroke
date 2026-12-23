@@ -595,10 +595,11 @@ fn procedural_layer(name: String, g: MaterialGraph) -> Layer {
         }],
         mask: None,
         children: vec![],
+        excluded_parts: Vec::new(),
     }
 }
 
-fn file_name(name: &str) -> String {
+pub(super) fn file_name(name: &str) -> String {
     let s: String = name.chars().map(|c| if c.is_alphanumeric() || c == ' ' || c == '-' || c == '_' { c } else { '_' }).collect();
     let s = s.trim().to_string();
     if s.is_empty() { "Material".into() } else { s }
@@ -817,7 +818,7 @@ impl AppState {
 
     /// Where shelf materials are saved: `materials` of the default library (a library of our own in the config
     /// folder when none is set up).
-    fn material_dir(&mut self) -> Option<std::path::PathBuf> {
+    pub(super) fn material_dir(&mut self) -> Option<std::path::PathBuf> {
         let lib = self.config.libraries.iter().find(|l| l.default).or(self.config.libraries.first()).map(|l| l.path.clone());
         let root = match lib {
             Some(p) => crate::library::resolve_root(&p),

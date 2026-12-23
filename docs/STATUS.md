@@ -23,11 +23,11 @@ Codenames: **Umbra** (painting), **Penumbra** (procedural authoring), **Chimera*
 |---|---|---|---|---|---|---|---|
 | PRJ. Projects and files | 23 | 2 | 6 |  | 2 | 13 |  |
 | TXS. Texture sets and channels | 23 | 4 | 6 | 1 |  | 12 |  |
-| LYR. Layer stack | 30 | 6 | 10 | 1 |  | 13 |  |
+| LYR. Layer stack | 30 | 6 | 14 | 1 |  | 9 |  |
 | BLD. Blend modes | 10 | 6 | 1 |  |  | 3 |  |
 | EFX. Effects | 25 | 7 | 6 | 6 | 1 | 3 | 2 |
 | PRO. Projections | 11 | 1 | 5 |  |  | 5 |  |
-| TLS. Painting tools | 22 |  | 8 | 1 |  | 13 |  |
+| TLS. Painting tools | 22 |  | 11 | 1 |  | 10 |  |
 | BRS. Brushes, alphas, stencils | 12 |  | 6 |  | 1 | 5 |  |
 | SUB. Procedurals (Chimera) | 18 | 5 | 3 | 5 |  | 5 |  |
 | RES. Resources and shelf | 13 | 3 | 3 |  |  | 7 |  |
@@ -40,9 +40,9 @@ Codenames: **Umbra** (painting), **Penumbra** (procedural authoring), **Chimera*
 | SCR. Scripting and plugins | 5 |  | 1 |  |  | 4 |  |
 | PRF. Performance and engine | 8 | 4 | 2 |  |  | 2 |  |
 | PLS. Beyond the reference | 18 | 1 | 6 |  |  | 9 | 2 |
-| **Total** | **307** | **48** | **106** | **19** | **4** | **126** | **4** |
+| **Total** | **307** | **48** | **113** | **19** | **4** | **119** | **4** |
 
-Coverage (done, partial, approx or read): 177/307 (58%). Only `done`: 48/307.
+Coverage (done, partial, approx or read): 184/307 (60%). Only `done`: 48/307.
 
 ## PRJ. Projects and files
 
@@ -116,12 +116,12 @@ Coverage (done, partial, approx or read): 177/307 (58%). Only `done`: 48/307.
 | LYR-10 | Layer content effect stack | `partial` |
 | LYR-11 | Add paint / fill / group layer, group (Ctrl+G), ungroup, delete (Del) | `partial` |
 | LYR-12 | Reorder by drag, move between groups | `done` |
-| LYR-13 | Multi-selection of layers and effects | `planned` |
+| LYR-13 | Multi-selection of layers and effects | `partial` |
 | LYR-14 | Duplicate (Ctrl+D), copy / cut / paste (Ctrl+C/X/V), paste between texture sets | `partial` |
 | LYR-15 | Instance layers (paste as instance, across texture sets, jump to source) | `planned` |
-| LYR-16 | Smart materials: apply from the shelf, create, save | `planned` |
-| LYR-17 | Smart masks: apply, create, save | `planned` |
-| LYR-18 | Geometry mask by mesh name or UV tile, include / exclude (Alt+H) | `planned` |
+| LYR-16 | Smart materials: apply from the shelf, create, save | `partial` |
+| LYR-17 | Smart masks: apply, create, save | `partial` |
+| LYR-18 | Geometry mask by mesh name or UV tile, include / exclude (Alt+H) | `partial` |
 | LYR-19 | Add mask: white, black, bitmap, with color selection, with height combination | `partial` |
 | LYR-20 | Mask actions: enable / disable, invert, invert background, clear, remove | `partial` |
 | LYR-21 | Export mask (file, clipboard), export layer channels | `planned` |
@@ -204,9 +204,9 @@ Coverage (done, partial, approx or read): 177/307 (58%). Only `done`: 48/307.
 | TLS-02 | Paint all channels at once (color, height, roughness, metallic, normal, opacity, emissive) | `partial` |
 | TLS-03 | Eraser (2) with channel selection | `partial` |
 | TLS-04 | Projection (3): tiling mode, grayscale, texture | `planned` |
-| TLS-05 | Polygon fill (4): triangle, polygon, element, UV island | `planned` |
-| TLS-06 | Smudge (5) | `planned` |
-| TLS-07 | Clone (6 relative, Ctrl+6 absolute, V+LMB source) | `planned` |
+| TLS-05 | Polygon fill (4): triangle, polygon, element, UV island | `partial` |
+| TLS-06 | Smudge (5) | `partial` |
+| TLS-07 | Clone (6 relative, Ctrl+6 absolute, V+LMB source) | `partial` |
 | TLS-08 | Material picker (P), color picker (I), color-managed picker | `planned` |
 | TLS-09 | Physical paint / eraser / projection (Ctrl+1, 2, 3) | `planned` |
 | TLS-10 | Paint, erase, smudge, filled and ribbon along a path | `planned` |

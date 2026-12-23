@@ -13,34 +13,34 @@ use shard_model::{PaintAction, Stroke};
 
 use crate::mesh::Mesh;
 
-struct Texel {
-    idx: u32,
-    pos: Vec3,
+pub(crate) struct Texel {
+    pub(crate) idx: u32,
+    pub(crate) pos: Vec3,
     normal: Vec3,
 }
 
 /// Surface samples of one texture set at one resolution, in a uniform 3D grid.
-struct Cloud {
+pub(crate) struct Cloud {
     w: u32,
     h: u32,
-    texels: Vec<Texel>,
+    pub(crate) texels: Vec<Texel>,
     lo: Vec3,
     cell: f32,
     dim: usize,
     cells: Vec<Vec<u32>>,
     /// Typical world-space size of a texel.
-    texel_size: f32,
+    pub(crate) texel_size: f32,
     /// World-space size of a texel on every triangle of the mesh (0 where the triangle is not of this set): the UV
     /// islands of one set are scaled very differently, and a brush smaller than the texels of its island has to
     /// reach the nearest texel centre all the same.
     tri_texel: Vec<f32>,
     /// Texel (index into `texels`) of every image index, `u32::MAX` where the set has no surface.
-    by_idx: Vec<u32>,
+    pub(crate) by_idx: Vec<u32>,
 }
 
 /// The texel cloud of a set at a size, kept between compositions (each makes its own [`SetStrokes`]; the cloud took
 /// 100-400 ms per stroke edit at 512-1024): the last three, by mesh, set and size.
-fn shared_cloud(mesh: &Mesh, set: usize, w: u32, h: u32) -> std::sync::Arc<Cloud> {
+pub(crate) fn shared_cloud(mesh: &Mesh, set: usize, w: u32, h: u32) -> std::sync::Arc<Cloud> {
     use std::sync::{Arc, Mutex, OnceLock};
     type Memo = Mutex<Vec<((u64, usize, u32, u32), Arc<Cloud>)>>;
     static MEMO: OnceLock<Memo> = OnceLock::new();
@@ -157,7 +157,7 @@ impl Cloud {
         Cloud { w, h, texels, lo, cell, dim, cells, texel_size, tri_texel, by_idx }
     }
 
-    fn query(&self, centre: Vec3, r: f32, mut f: impl FnMut(&Texel)) {
+    pub(crate) fn query(&self, centre: Vec3, r: f32, mut f: impl FnMut(&Texel)) {
         let lo = ((centre - Vec3::splat(r) - self.lo) / self.cell).floor().max(Vec3::ZERO);
         let hi = ((centre + Vec3::splat(r) - self.lo) / self.cell).floor().min(Vec3::splat(self.dim as f32 - 1.0));
         if hi.x < lo.x || hi.y < lo.y || hi.z < lo.z {
@@ -179,7 +179,7 @@ impl Cloud {
     }
 }
 
-fn falloff(d: f32, hardness: f32) -> f32 {
+pub(crate) fn falloff(d: f32, hardness: f32) -> f32 {
     if d >= 1.0 {
         0.0
     } else if d <= hardness {
@@ -659,6 +659,17 @@ impl SetStrokes<'_> {
         std::mem::take(&mut seen).into_iter().collect()
     }
 
+    /// Identity of what a click of `granularity` on triangle `tri` fills.
+    pub fn group_of(&self, tri: usize, granularity: i32) -> u32 {
+        self.ensure_groups();
+        let g = self.groups.read().unwrap().clone().unwrap();
+        match granularity {
+            2 => g.element[tri],
+            3 => g.chunk[tri],
+            _ => tri as u32,
+        }
+    }
+
     fn hit_ray(&self, h: &shard_model::DecalHit) -> Option<(Vec3, Vec3)> {
         let inv = Mat4::from_cols_array(&h.proj_view_inv);
         // same convention as the stroke keys: normalised by the window height, y up, square-pixel NDC
@@ -752,6 +763,10 @@ impl StampKnobs {
 }
 
 impl shard_compose::StrokeRaster for SetStrokes<'_> {
+    fn pull(&self, a: &PaintAction, w: u32, h: u32, shape: Option<&shard_compose::Image>, emit: &mut dyn FnMut(Vec<shard_compose::Pulled>)) {
+        self.pull_strokes(a, w, h, shape, emit)
+    }
+
     fn cache_token(&self) -> Option<u64> {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();

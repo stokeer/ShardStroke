@@ -202,6 +202,7 @@ pub fn new_group(name: &str, children: Vec<Layer>) -> Layer {
         content: Vec::new(),
         mask: None,
         children,
+        excluded_parts: Vec::new(),
     }
 }
 
@@ -251,6 +252,73 @@ pub fn move_to(layers: &mut Vec<Layer>, from: &[usize], parent: &[usize], index:
     insert(layers, &parent, index, l)
 }
 
+/// The layers of `uids` from the top of the stack down, without those inside another one of them.
+pub fn outermost(layers: &[Layer], uids: &[u64]) -> Vec<u64> {
+    let mut out = Vec::new();
+    for l in layers {
+        if uids.contains(&l.uid) {
+            out.push(l.uid);
+        } else {
+            out.extend(outermost(&l.children, uids));
+        }
+    }
+    out
+}
+
+/// Take the layers `uids` out of the stack, top first.
+pub fn remove_all(layers: &mut Vec<Layer>, uids: &[u64]) -> Vec<Layer> {
+    let picked = outermost(layers, uids);
+    picked.iter().filter_map(|u| path_of_uid(layers, *u).and_then(|p| remove(layers, &p))).collect()
+}
+
+/// Insert `new` (top first) as children `index`.. of the group at `parent`. Returns their ids.
+pub fn insert_all(layers: &mut Vec<Layer>, parent: &[usize], index: usize, new: Vec<Layer>) -> Vec<u64> {
+    let uids: Vec<u64> = new.iter().map(|l| l.uid).collect();
+    let index = index.min(siblings_mut(layers, parent).map_or(0, |s| s.len()));
+    for l in new.into_iter().rev() {
+        insert(layers, parent, index, l);
+    }
+    uids
+}
+
+/// Move the layers `uids` together to child `index` of the group at `parent` (paths before the move). Refused when
+/// the target is inside one of them.
+pub fn move_all(layers: &mut Vec<Layer>, uids: &[u64], parent: &[usize], index: usize) -> bool {
+    let picked = outermost(layers, uids);
+    let paths: Vec<Vec<usize>> = picked.iter().filter_map(|u| path_of_uid(layers, *u)).collect();
+    if picked.is_empty() || paths.iter().any(|p| parent.starts_with(p)) {
+        return false;
+    }
+    // what the drop lands above, among the layers that stay
+    let anchor = {
+        let sib = match parent {
+            [] => &layers[..],
+            p => match layer_at(layers, p) {
+                Some(g) => &g.children[..],
+                None => return false,
+            },
+        };
+        sib.iter().skip(index).find(|l| !picked.contains(&l.uid)).map(|l| l.uid)
+    };
+    let group = uid_at(layers, parent);
+    let taken = remove_all(layers, &picked);
+    let parent = group.and_then(|u| path_of_uid(layers, u)).unwrap_or_default();
+    let index = anchor.and_then(|u| path_of_uid(layers, u)).and_then(|p| p.last().copied()).unwrap_or(usize::MAX);
+    insert_all(layers, &parent, index, taken);
+    true
+}
+
+/// Wrap the layers `uids` in a new group where the topmost one is. Returns the group's id.
+pub fn group_all(layers: &mut Vec<Layer>, uids: &[u64]) -> Option<u64> {
+    let first = *outermost(layers, uids).first()?;
+    let at = path_of_uid(layers, first)?;
+    let g = new_group("Group", remove_all(layers, uids));
+    let uid = g.uid;
+    let (idx, parent) = at.split_last()?;
+    insert(layers, parent, *idx, g)?;
+    Some(uid)
+}
+
 /// Add a mask to the layer: white shows everything, black hides everything.
 pub fn add_mask(l: &mut Layer, white: bool) {
     l.mask = Some(Mask { enabled: true, initial: if white { 1 } else { 0 }, effects: Vec::new(), explicit: true });
@@ -271,6 +339,7 @@ mod tests {
             content: vec![],
             mask: None,
             children: vec![],
+            excluded_parts: Vec::new(),
         }
     }
 
@@ -290,6 +359,42 @@ mod tests {
         let mut renamed = base.clone();
         renamed[0].name = "Z".into();
         assert_eq!(describe_change(&base, &renamed), "Rename layer 'A' to 'Z'");
+    }
+
+    #[test]
+    fn several_layers_move_group_and_leave_together() {
+        let names = |ls: &[Layer]| -> String {
+            fn go(ls: &[Layer], o: &mut String) {
+                for l in ls {
+                    o.push_str(&l.name);
+                    if l.kind == LayerKind::Group {
+                        o.push('(');
+                        go(&l.children, o);
+                        o.push(')');
+                    }
+                }
+            }
+            let mut o = String::new();
+            go(ls, &mut o);
+            o
+        };
+        let mut g = new_group("G", vec![layer("x"), layer("y")]);
+        g.name = "G".into();
+        let stack = vec![layer("a"), layer("b"), g, layer("c"), layer("d")];
+        let id = |n: &str| stack.iter().chain(&stack[2].children).find(|l| l.name == n).unwrap().uid;
+        let mut s = stack.clone();
+        assert!(move_all(&mut s, &[id("d"), id("a")], &[2], 1));
+        assert_eq!(names(&s), "bG(xady)c");
+        let mut s = stack.clone();
+        assert!(move_all(&mut s, &[id("a"), id("x")], &[], 5));
+        assert_eq!(names(&s), "bG(y)cdax");
+        assert!(!move_all(&mut stack.clone(), &[id("G"), id("a")], &[2], 0), "into itself");
+        let mut s = stack.clone();
+        group_all(&mut s, &[id("c"), id("y"), id("b")]).unwrap();
+        assert_eq!(names(&s), "aGroup(byc)G(x)d");
+        let mut s = stack.clone();
+        assert_eq!(remove_all(&mut s, &[id("x"), id("G")]).len(), 1, "a child goes with its group");
+        assert_eq!(names(&s), "abcd");
     }
 
     #[test]

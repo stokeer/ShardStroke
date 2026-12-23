@@ -20,5 +20,6 @@ pub mod oracle;
 pub mod persist;
 pub mod project;
 pub mod raster;
+pub mod pull;
 pub mod strokes;
 pub mod text;

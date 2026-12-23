@@ -29,6 +29,7 @@ fn fill_layer(name: &str, color: [f32; 3], bit: u32, blend_mode: BlendMode, opac
         }],
         mask: None,
         children: vec![],
+        excluded_parts: Vec::new(),
     }
 }
 
@@ -290,6 +291,7 @@ fn replace_group_flattens_a_channel_its_children_do_not_write() {
         content: vec![],
         mask: None,
         children: vec![child.clone()],
+        excluded_parts: Vec::new(),
     };
     let doc = |mode| Document {
         kind: DocKind::Project,
@@ -395,6 +397,7 @@ fn group_of(name: &str, children: Vec<Layer>, blend: Vec<ChannelBlend>, content:
         content,
         mask: None,
         children,
+        excluded_parts: Vec::new(),
     }
 }
 
@@ -516,6 +519,7 @@ fn native_filter_in_layer_content_and_as_filter_layer() {
         content: vec![filter("invert")],
         mask: None,
         children: vec![],
+        excluded_parts: Vec::new(),
     };
     let doc = Document {
         kind: DocKind::Project,
@@ -600,6 +604,7 @@ fn paint_layer(effects: Vec<EffectKind>) -> Layer {
             .collect(),
         mask: None,
         children: vec![],
+        excluded_parts: Vec::new(),
     }
 }
 
@@ -668,6 +673,7 @@ fn procedural_layer_reads_its_graph() {
         }],
         mask: None,
         children: vec![],
+        excluded_parts: Vec::new(),
     };
     let doc = Document {
         kind: DocKind::Project,
@@ -724,6 +730,7 @@ fn procedural_layer_timing() {
         }],
         mask: None,
         children: vec![],
+        excluded_parts: Vec::new(),
     };
     let doc = |g: MaterialGraph| Document { kind: DocKind::Project, name: "t".into(), root_class: String::new(), layers: vec![layer(g)] };
     for side in [1024u32, 2048] {
@@ -764,6 +771,7 @@ fn shelf_material_layer() {
         }],
         mask: None,
         children: vec![],
+        excluded_parts: Vec::new(),
     };
     let doc = Document { kind: DocKind::Project, name: "t".into(), root_class: String::new(), layers: vec![layer] };
     for bit in [0u32, 7, 13, 22, 1] {

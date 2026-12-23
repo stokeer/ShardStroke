@@ -414,6 +414,26 @@ pub struct PaintAction {
     /// `projSamplingWrap`: what lies outside the stencil (0 = nothing).
     #[serde(default)]
     pub proj_wrap: i32,
+    /// Polygon fill on a paint layer: clicks that give their polygons the action's colour.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hits: Vec<DecalHit>,
+    /// The strokes take what is elsewhere on the surface instead of the action's colour.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pull: Option<Pull>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum Pull {
+    /// From `offset` away: in NDC of the strokes' view, or a fraction of the texture for 2D strokes.
+    Clone { offset: [f32; 2] },
+    /// From where the brush was one stamp before.
+    Smudge,
+}
+
+impl PaintAction {
+    pub fn is_blank(&self) -> bool {
+        self.strokes.is_empty() && self.hits.is_empty()
+    }
 }
 
 /// Stencil source of a paint action.
@@ -576,6 +596,9 @@ pub struct Layer {
     pub content: Vec<Effect>,
     pub mask: Option<Mask>,
     pub children: Vec<Layer>,
+    /// Mesh parts (by name) the layer does not reach.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub excluded_parts: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

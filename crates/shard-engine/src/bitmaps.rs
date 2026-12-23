@@ -26,6 +26,29 @@ type SharedKey = (String, u32, String);
 static SHARED: std::sync::OnceLock<std::sync::Mutex<HashMap<SharedKey, Option<Arc<Image>>>>> =
     std::sync::OnceLock::new();
 
+static KEPT: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+/// Where resources that travelled with layers from other files are kept (named by their hash).
+pub fn set_kept_resources(dir: std::path::PathBuf) {
+    let _ = KEPT.set(dir);
+}
+
+fn keep(member: &str, bytes: &[u8]) -> bool {
+    let Some(to) = KEPT.get().and_then(|d| Some(d.join(member.strip_prefix("resources/")?))) else { return false };
+    to.is_file() || (to.parent().is_some_and(|d| std::fs::create_dir_all(d).is_ok()) && std::fs::write(&to, bytes).is_ok())
+}
+
+/// Keep the resources a smart material or mask file carries.
+pub fn keep_resources_of(file: &Path) {
+    let Ok(mut c) = shard_formats::Container::open(file) else { return };
+    let members: Vec<String> = c.members().map(|d| d.path.trim_start_matches('/').to_string()).filter(|m| m.strip_prefix("resources/").is_some_and(|n| !n.contains('/'))).collect();
+    for m in members {
+        if let Ok(b) = c.read(&m) {
+            keep(&m, &b);
+        }
+    }
+}
+
 impl ProjectBitmaps {
     pub fn open(path: &Path, max_dim: u32) -> Option<Self> {
         Some(Self {
@@ -50,7 +73,19 @@ impl ProjectBitmaps {
     }
 
     fn read(&self, member: &str) -> Option<Vec<u8>> {
-        self.container.write().unwrap().as_mut()?.read(member).ok()
+        let own = self.container.write().unwrap().as_mut().and_then(|c| c.read(member).ok());
+        own.or_else(|| std::fs::read(KEPT.get()?.join(member.strip_prefix("resources/")?)).ok())
+    }
+
+    /// Copy the file behind `resource` to the kept resources, so that layers taken to another project find it.
+    /// True when it is there (or is a file or built in).
+    pub fn keep_resource(&self, resource: &str) -> bool {
+        if resource.starts_with("file:") || !resource.contains("version=") {
+            return true;
+        }
+        let Some(image) = Self::member_for(resource) else { return false };
+        let sbsar = format!("{}.sbsar", image.trim_end_matches(".image"));
+        [sbsar, image].iter().any(|m| self.read(m).is_some_and(|b| keep(m, &b)))
     }
 
     /// Does the project blend in ACEScg? `colorManagementWorkflow` 1 is OCIO; with the ACES config its working

@@ -544,6 +544,8 @@ fn paint_action(a: &Object) -> PaintAction {
         stencil: first_obj(a, "sourceStencil").map(stencil),
         proj: raw_floats::<9>(a.get("projMatrix")),
         proj_wrap: a.get("projSamplingWrap").and_then(Value::as_i64).unwrap_or(0) as i32,
+        hits: Vec::new(),
+        pull: None,
     }
 }
 
@@ -678,5 +680,6 @@ fn layer(o: &Object) -> Layer {
         children: sub(o, "subStack")
             .map(|s| list(s, "items").iter().rev().filter_map(Value::as_object).map(layer).collect())
             .unwrap_or_default(),
+        excluded_parts: Vec::new(),
     }
 }

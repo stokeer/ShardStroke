@@ -25,10 +25,10 @@ the original project, not "looks similar".
 
 1. **Editable, measured base**: GPU compositor that re-evaluates only what changed (instant previews), the
    remaining blend modes and channels, resolution and colour management.
-2. **Faithful content**: warp projection and projection manipulators, geometry masks, padding, smart materials and masks, instance layers,
+2. **Faithful content**: warp projection and projection manipulators, geometry masks picked in the viewport, padding, instance layers,
    a native procedural engine.
-3. **Real painting**: the remaining channels (normal, opacity, emissive), the full tool set (projection, polygon
-   fill, smudge, clone), symmetry, lazy mouse, quick mask, pressure curves, brush presets.
+3. **Real painting**: the remaining channels (normal, opacity, emissive), the remaining tools (projection, material
+   picker), symmetry, lazy mouse, quick mask, pressure curves, brush presets.
 4. **See and produce**: display settings, shaders, shadows and ambient occlusion, UDIM.
 5. **Complete shell**: full Layers panel, Texture Set Settings, layouts, New Project, welcome screen.
 

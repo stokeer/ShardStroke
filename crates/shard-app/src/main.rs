@@ -15,6 +15,7 @@ mod export;
 mod library;
 mod previews;
 mod gui;
+mod icon_glyphs;
 mod icons;
 mod paint;
 mod wintab;
@@ -641,6 +642,8 @@ struct App {
     /// Button dragging the 2D view (middle pans, Alt + right zooms) and where it went down.
     flat_drag: Option<MouseButton>,
     flat_from: Vec2,
+    /// V held: a click sets the clone's source.
+    v_down: bool,
     flat_texture: Option<wgpu::Texture>,
     /// SHARD_TRACE_LATENCY: when the oldest pointer move not yet on screen arrived.
     moved_at: Option<std::time::Instant>,
@@ -699,6 +702,11 @@ impl App {
             return true;
         }
         self.st.scene.flat = Some(flat);
+        if self.v_down && self.st.scene.tool == Tool::Clone {
+            self.st.set_clone_source(aspect, ndc);
+            self.st.scene.flat = None;
+            return true;
+        }
         if self.mods.shift_key() && self.st.paint_line(aspect, vp, ndc, self.mods.control_key()) {
             self.st.scene.flat = None;
             return true;
@@ -718,6 +726,10 @@ impl App {
             self.st.quick_takes_click(vp)
         };
         if down && !over_ui && !quick {
+            if let (true, Some((ndc, aspect, _))) = (self.v_down && self.st.scene.tool == Tool::Clone, self.viewport_ndc()) {
+                self.st.set_clone_source(aspect, ndc);
+                return;
+            }
             self.left = true;
             if self.mods.shift_key() && !self.mods.alt_key() {
                 if let Some((ndc, aspect, vp)) = self.viewport_ndc() {
@@ -952,6 +964,7 @@ impl ApplicationHandler for App {
                 self.focus_changed = std::time::Instant::now();
                 // Alt may have been released in another window: the next key must not read it as held
                 self.mods = ModifiersState::default();
+                self.v_down = false;
             }
             WindowEvent::Resized(s) => {
                 if let Some(g) = &mut self.gfx {
@@ -1024,6 +1037,9 @@ impl ApplicationHandler for App {
                 };
                 let cam = &mut self.st.scene.cam;
                 cam.dist = (cam.dist * (1.0 - y * 0.1)).clamp(0.3, 50.0);
+            }
+            WindowEvent::KeyboardInput { event, .. } if matches!(event.physical_key, winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::KeyV)) && !self.mods.control_key() => {
+                self.v_down = event.state == ElementState::Pressed && !consumed;
             }
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed && !consumed => {
                 if std::env::var_os("SHARD_TRACE_VIEW").is_some() {
@@ -1111,6 +1127,12 @@ impl ApplicationHandler for App {
                     }
                     Key::Character("1") if !in_graph => self.st.scene.tool = Tool::Paint,
                     Key::Character("2") if !in_graph => self.st.scene.tool = Tool::Eraser,
+                    Key::Character("4") if !in_graph => self.st.scene.tool = Tool::PolyFill,
+                    Key::Character("5") if !in_graph => self.st.scene.tool = Tool::Smudge,
+                    Key::Character("6") if !in_graph => {
+                        self.st.scene.tool = Tool::Clone;
+                        self.st.tools.absolute = self.mods.control_key();
+                    }
                     _ => {}
                 }
             }
@@ -1703,6 +1725,7 @@ fn main() {
         pen: None,
         flat_drag: None,
         flat_from: Vec2::ZERO,
+        v_down: false,
         flat_texture: None,
         moved_at: None,
         tablet: None,

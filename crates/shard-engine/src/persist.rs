@@ -321,6 +321,7 @@ mod tests {
                 }],
             }),
             children: vec![],
+            excluded_parts: Vec::new(),
         }
     }
 

@@ -27,6 +27,9 @@ Open-source libraries used as dependencies (fetched by Cargo, not copied into th
 Fonts in the source repository (crates/shard-app/assets/fonts, licence files next to them):
 - JetBrains Mono, Copyright The JetBrains Mono Project Authors, SIL Open Font License 1.1.
 - Silkscreen, Copyright The Silkscreen Project Authors, SIL Open Font License 1.1.
+- icons.ttf, built by tools/gen_icons.py from Phosphor Icons, Copyright Phosphor Icons, MIT
+  (https://github.com/phosphor-icons/core), and one icon (croissant) of MingCute Icon, Copyright MingCute Design,
+  Apache-2.0 (https://github.com/Richard9394/MingCute), both through Iconify.
 
 Design references:
 - TextureCraft by the ArtCraft team (https://github.com/storytold/texturecraft), MIT OR Apache-2.0, was

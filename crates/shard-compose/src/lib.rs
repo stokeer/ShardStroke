@@ -257,6 +257,14 @@ fn brush_shape(b: &shard_model::Brush, ctx: &Ctx) -> Option<Arc<Image>> {
     ctx.opts.maps.render_graph(p, None, BRUSH_SHAPE_SIDE, BRUSH_SHAPE_SIDE, None)
 }
 
+/// A texel that takes `a` of the colour at `uv` (0..1, v down).
+#[derive(Clone, Copy, Debug)]
+pub struct Pulled {
+    pub texel: u32,
+    pub uv: [f32; 2],
+    pub a: f32,
+}
+
 /// Replays recorded paint strokes of a texture set into a single-channel texture-space buffer.
 pub trait StrokeRaster: Sync {
     /// Blend every stroke of `action` into `buf` (`w * h`): towards `value` for painting, or towards
@@ -279,6 +287,9 @@ pub trait StrokeRaster: Sync {
     fn decal(&self, _hits: &[shard_model::DecalHit], _buf: &mut [f32], _w: u32, _h: u32, _value: f32) -> bool {
         false
     }
+
+    /// The texels of a clone or smudge action and where each takes its colour, in batches applied one after another.
+    fn pull(&self, _a: &shard_model::PaintAction, _w: u32, _h: u32, _shape: Option<&Image>, _emit: &mut dyn FnMut(Vec<Pulled>)) {}
 
     /// Identity of the mesh and settings the replay depends on (see [`MeshMaps::cache_token`]).
     fn cache_token(&self) -> Option<u64> {
@@ -473,7 +484,7 @@ fn gpu_sync(acc: &mut Image, ctx: &mut Ctx) {
 
 /// A layer whose filters process the stack below it (no fill of its own): its content reads the accumulator.
 fn layer_reads_stack(l: &Layer) -> bool {
-    (std::env::var_os("SHARD_FILTER_ON_ACC").is_some() || !effects_have_fill(&l.content)) && effects_read_stack(&l.content)
+    has_pull(&l.content) || (std::env::var_os("SHARD_FILTER_ON_ACC").is_some() || !effects_have_fill(&l.content)) && effects_read_stack(&l.content)
 }
 
 fn effects_read_stack(es: &[Effect]) -> bool {
@@ -638,7 +649,7 @@ pub fn writes_channel(doc: &Document, bit: u32) -> bool {
                 | Source::Reference { channels, .. } => channels.contains(bit),
                 _ => false,
             }),
-            EffectKind::Paint(a) => !a.strokes.is_empty() && (e.channels.is_empty() || e.channels.contains(bit)),
+            EffectKind::Paint(a) => !a.is_blank() && (e.channels.is_empty() || e.channels.contains(bit)),
             EffectKind::Group { children } => eff(children, bit),
             _ => false,
         })
@@ -2309,7 +2320,12 @@ fn mask_effects(effects: &[Effect], mut v: Scalar, l: &Layer, ctx: &mut Ctx, npx
                     }
                 };
             }
-            EffectKind::Paint(a) | EffectKind::Eraser(a) | EffectKind::Smudge(a) if a.strokes.is_empty() => {}
+            EffectKind::Paint(a) | EffectKind::Eraser(a) | EffectKind::Smudge(a) if a.is_blank() => {}
+            EffectKind::Smudge(a) if a.pull.is_some() && ctx.opts.strokes.is_some() => {
+                let mut plane = Image { w: ctx.w, h: ctx.h, n: 1, data: (0..npx).map(|i| v.at(i)).collect() };
+                pull_over(a, ctx, &mut plane, None, None);
+                v = Scalar::Map(plane.data);
+            }
             EffectKind::Paint(a) | EffectKind::Eraser(a) if ctx.opts.allow_approx && ctx.opts.strokes.is_some() => {
                 if !a.strokes.is_empty() {
                     let raster = ctx.opts.strokes.unwrap();
@@ -3075,8 +3091,23 @@ fn content_value(l: &Layer, bit: u32, n: usize, acc: &Image, ctx: &mut Ctx) -> O
                         ctx.notes.push(format!("{} effect on '{}'", effect_name(&e.kind), name));
                     }
                 }
+                EffectKind::Smudge(a) if a.pull.is_some() && ctx.opts.strokes.is_some() => {
+                    let writes = a.color.iter().any(|s| matches!(s, Source::Uniform { channels, .. } if channels.contains(bit)));
+                    if !writes {
+                        continue;
+                    }
+                    let (mut img, cover, op) = match result.take() {
+                        Some((Content::Covered(i, c), op)) => (i, Some(c.to_vec()), op),
+                        Some((Content::Map(i), op)) => (i, None, op),
+                        Some((Content::Const(v), op)) => (Image::filled(ctx.w, ctx.h, &v), None, op),
+                        None => (Image::filled(ctx.w, ctx.h, &vec![0.0; n]), Some(vec![0.0; (ctx.w * ctx.h) as usize]), 1.0),
+                    };
+                    let mut cover = cover;
+                    pull_over(a, ctx, &mut img, cover.as_mut(), Some(acc));
+                    *result = Some((cover.map_or_else(|| Content::Map(img.clone()), |c| Content::Covered(img.clone(), Arc::new(c))), op));
+                }
                 EffectKind::Paint(a) | EffectKind::Eraser(a)
-                    if !a.strokes.is_empty() && (e.channels.is_empty() || e.channels.contains(bit)) && ctx.opts.strokes.is_some() =>
+                    if !a.is_blank() && (e.channels.is_empty() || e.channels.contains(bit)) && ctx.opts.strokes.is_some() =>
                 {
                     let erase = matches!(e.kind, EffectKind::Eraser(_));
                     // a paint action writes the channels it has a value for; an eraser removes every channel
@@ -3162,6 +3193,10 @@ fn paint_coverage(a: &shard_model::PaintAction, ctx: &Ctx) -> Option<Arc<Vec<f32
     };
     let shape = brush_shape(&a.brush, ctx);
     let mut buf = vec![0.0f32; (ctx.w * ctx.h) as usize];
+    if !a.hits.is_empty() {
+        raster.decal(&a.hits, &mut buf, ctx.w, ctx.h, 1.0);
+        buf.iter_mut().for_each(|v| *v *= a.opacity);
+    }
     raster.paint(a, &mut buf, ctx.w, ctx.h, 1.0, None, stencil.as_deref(), shape.as_deref());
     if std::env::var_os("SHARD_TRACE_STROKES").is_some() {
         eprintln!("[paint] coverage of {} strokes at {}x{}: {:.0} texels", a.strokes.len(), ctx.w, ctx.h, buf.iter().sum::<f32>());
@@ -3174,6 +3209,84 @@ fn paint_coverage(a: &shard_model::PaintAction, ctx: &Ctx) -> Option<Arc<Vec<f32
         m.remove(0);
     }
     Some(cover)
+}
+
+/// Apply a clone or smudge to `img`, which covers its texels by `cover` (all of it without) over `below`. Every batch
+/// reads the picture as the one before left it.
+fn pull_over(a: &shard_model::PaintAction, ctx: &Ctx, img: &mut Image, mut cover: Option<&mut Vec<f32>>, below: Option<&Image>) {
+    let Some(batches) = pulled(a, ctx) else { return };
+    let (w, h, n) = (ctx.w as i64, ctx.h as i64, img.n);
+    let mut new: Vec<f32> = Vec::new();
+    for b in batches.iter() {
+        new.clear();
+        new.resize(b.len() * n, 0.0);
+        {
+            let (img, cover) = (&*img, cover.as_deref());
+            let at = |x: i64, y: i64, c: usize| {
+                let i = (y.clamp(0, h - 1) * w + x.clamp(0, w - 1)) as usize;
+                let v = img.data[i * n + c];
+                match (cover, below) {
+                    (Some(k), Some(u)) => u.data[i * u.n + c.min(u.n - 1)] * (1.0 - k[i]) + v * k[i],
+                    _ => v,
+                }
+            };
+            procedural::par_rows(&mut new, n, |k, out| {
+                let (x, y) = (b[k].uv[0] * w as f32 - 0.5, b[k].uv[1] * h as f32 - 0.5);
+                let (x0, y0) = (x.floor(), y.floor());
+                let (fx, fy, xi, yi) = (x - x0, y - y0, x0 as i64, y0 as i64);
+                for (c, o) in out.iter_mut().enumerate() {
+                    let top = at(xi, yi, c) * (1.0 - fx) + at(xi + 1, yi, c) * fx;
+                    let low = at(xi, yi + 1, c) * (1.0 - fx) + at(xi + 1, yi + 1, c) * fx;
+                    *o = top * (1.0 - fy) + low * fy;
+                }
+            });
+        }
+        for (p, v) in b.iter().zip(new.chunks_exact(n)) {
+            let i = p.texel as usize;
+            let k = cover.as_ref().map_or(1.0, |c| c[i]);
+            let total = k + p.a - k * p.a;
+            for (d, s) in img.data[i * n..(i + 1) * n].iter_mut().zip(v) {
+                *d = if total > 0.0 { (*d * k * (1.0 - p.a) + s * p.a) / total } else { *s };
+            }
+            if let Some(c) = cover.as_mut() {
+                c[i] = total;
+            }
+        }
+    }
+}
+
+/// Where the texels of a clone or smudge take their colour from, found once for every channel.
+fn pulled(a: &shard_model::PaintAction, ctx: &Ctx) -> Option<Arc<Vec<Vec<Pulled>>>> {
+    use std::hash::{Hash, Hasher};
+    type Memo = std::sync::Mutex<Vec<(u64, Arc<Vec<Vec<Pulled>>>)>>;
+    static MEMO: std::sync::OnceLock<Memo> = std::sync::OnceLock::new();
+    let raster = ctx.opts.strokes?;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (debug_hash(a), ctx.w, ctx.h, raster.cache_token()).hash(&mut h);
+    let key = h.finish();
+    let memo = MEMO.get_or_init(Default::default);
+    if let Some(hit) = memo.lock().ok()?.iter().find(|(k, _)| *k == key) {
+        return Some(hit.1.clone());
+    }
+    let shape = brush_shape(&a.brush, ctx);
+    let mut out = Vec::new();
+    raster.pull(a, ctx.w, ctx.h, shape.as_deref(), &mut |b| out.push(b));
+    let out = Arc::new(out);
+    let mut memo = memo.lock().ok()?;
+    memo.push((key, out.clone()));
+    let bytes = |b: &Vec<Vec<Pulled>>| b.iter().map(|x| x.len() * std::mem::size_of::<Pulled>()).sum::<usize>();
+    while memo.len() > 1 && memo.iter().map(|(_, b)| bytes(b)).sum::<usize>() > 256 << 20 {
+        memo.remove(0);
+    }
+    Some(out)
+}
+
+fn has_pull(es: &[Effect]) -> bool {
+    es.iter().any(|e| match &e.kind {
+        EffectKind::Smudge(a) => a.pull.is_some(),
+        EffectKind::Group { children } => has_pull(children),
+        _ => false,
+    })
 }
 
 /// The layer content after a paint (towards `value`) or an eraser pass with coverage `cover`: over opaque content
@@ -3245,7 +3358,7 @@ fn content_key(l: &Layer, bit: u32, n: usize, ctx: &Ctx, filter_layer: bool) -> 
         })
     }
     ctx.ck?;
-    if (filter_layer && has_filter(&l.content)) || std::env::var_os("SHARD_NO_CONTENT_CACHE").is_some() {
+    if (filter_layer && has_filter(&l.content)) || has_pull(&l.content) || std::env::var_os("SHARD_NO_CONTENT_CACHE").is_some() {
         return None;
     }
     let maps = ctx.opts.maps.cache_token()?;
@@ -3490,6 +3603,11 @@ fn apply_layer(l: &Layer, bit: u32, acc: &mut Image, ctx: &mut Ctx) {
         ctx.approx.push(format!("mask of group '{}' not reproducible: {}", l.name, if empty_ok { "initial value used" } else { "ignored" }));
     }
     let npx = (acc.w * acc.h) as usize;
+    if !l.excluded_parts.is_empty() {
+        if let Some(parts) = ctx.opts.maps.parts(&l.excluded_parts, acc.w, acc.h) {
+            m = Scalar::Map((0..npx).map(|i| m.at(i) * parts[i]).collect());
+        }
+    }
     if l.kind == LayerKind::Group {
         gpu_sync(acc, ctx);
         if std::env::var_os("SHARD_TRACE_LAYERS").is_some() && bit == 0 {
