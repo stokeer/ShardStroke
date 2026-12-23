@@ -375,6 +375,14 @@ fn masks_with_anchors_are_kept_and_follow_the_anchor() {
     assert!((b - 0.3).abs() < 1e-3, "{b}");
     let b2 = run(&stack(0.3), token);
     assert!((b2 - 0.3).abs() < 1e-3, "{b2}");
+    // the anchor sits on a layer inside the group whose mask reads it
+    let mut nested = stack(0.6);
+    let holder = nested.layers.remove(1);
+    let mut group = group_of("group", vec![fill_layer("white", [1.0, 1.0, 1.0], 0, BlendMode::NORMAL, 1.0), holder], vec![], vec![]);
+    group.mask = nested.layers[0].mask.clone();
+    nested.layers[0] = group;
+    let g = run(&nested, token);
+    assert!((g - 0.6).abs() < 1e-3, "{g}");
 }
 
 fn group_of(name: &str, children: Vec<Layer>, blend: Vec<ChannelBlend>, content: Vec<Effect>) -> Layer {
@@ -771,5 +779,78 @@ fn shelf_material_layer() {
             Some(img) => eprintln!("channel {bit}: {:?} at the middle", img.pixel(side / 2, side / 2)),
             None => eprintln!("channel {bit}: MISSING"),
         }
+    }
+}
+
+/// A flat 8 x 8 surface facing +z over -1..1, u to the right and v down.
+struct Plate;
+
+impl shard_compose::MeshMaps for Plate {
+    fn mesh_map(&self, _: shard_compose::MeshMap) -> Option<std::sync::Arc<shard_compose::Image>> {
+        None
+    }
+
+    fn surface(&self, w: u32, h: u32) -> Option<std::sync::Arc<shard_compose::Surface>> {
+        let at = |i: u32| [(i % w) as f32 / w as f32 * 2.0 - 1.0 + 1.0 / w as f32, 1.0 - (i / w) as f32 / h as f32 * 2.0 - 1.0 / h as f32, 0.0];
+        let n = (w * h) as usize;
+        Some(std::sync::Arc::new(shard_compose::Surface { w, h, pos: (0..w * h).map(at).collect(), nrm: vec![[0.0, 0.0, 1.0]; n], covered: vec![true; n], lo: [-1.0; 3], hi: [1.0; 3] }))
+    }
+}
+
+/// Left half black, right half white.
+struct Halves;
+
+impl shard_compose::BitmapProvider for Halves {
+    fn bitmap(&self, _: &str) -> Option<std::sync::Arc<shard_compose::Image>> {
+        Some(std::sync::Arc::new(shard_compose::Image { w: 64, h: 4, n: 1, data: (0..256).map(|i| (i % 64 >= 32) as u32 as f32).collect() }))
+    }
+}
+
+#[test]
+fn bitmaps_are_projected_and_a_planar_decal_keeps_what_is_under_it() {
+    let picture = |projection: Projection, size: f32, wrap: i32| {
+        let mut l = fill_layer("picture", [0.0; 3], 7, BlendMode::NORMAL, 1.0);
+        let base = l.content[0].clone();
+        l.content[0] = Effect {
+            kind: EffectKind::Fill(Fill {
+                projection,
+                filtering: 2,
+                uv: UvTransform::default(),
+                sources: vec![Source::Uniform { channels: ChannelSet(1 << 7), color: Some([0.25; 3]), opacity: 1.0 }],
+                projector: None,
+                graph: None,
+            }),
+            ..base.clone()
+        };
+        if let EffectKind::Fill(f) = &mut l.content[0].kind {
+            f.projection = Projection::Uv;
+        }
+        l.content.push(Effect {
+            kind: EffectKind::Fill(Fill {
+                projection,
+                filtering: 2,
+                uv: UvTransform::default(),
+                sources: vec![Source::Bitmap { channels: ChannelSet(1 << 7), resource: Some("halves".into()), opacity: 1.0 }],
+                projector: Some(Projector { position: [0.0; 3], euler: [0.0; 3], size: [size; 3], wrap }),
+                graph: None,
+            }),
+            ..base
+        });
+        let doc = Document { kind: DocKind::Project, name: "t".into(), root_class: String::new(), layers: vec![l] };
+        let opts = shard_compose::Options { maps: &Plate, bitmaps: &Halves, allow_approx: true, ..Default::default() };
+        let c = shard_compose::compose_with(&doc, 8, 8, &[7], &opts);
+        (0..8).map(|x| c.channels[&7].pixel(x, 3)[0]).collect::<Vec<_>>()
+    };
+    for p in [Projection::Planar, Projection::Triplanar] {
+        let row = picture(p, 1.0, 1);
+        assert!(row[1] < 0.05 && row[6] > 0.95, "{p:?}: the picture spans the mesh {row:?}");
+    }
+    let decal = picture(Projection::Planar, 0.5, 0);
+    assert!((decal[0] - 0.25).abs() < 1e-3 && (decal[7] - 0.25).abs() < 1e-3, "outside the decal: {decal:?}");
+    assert!(decal[2] < 0.05 && decal[5] > 0.95, "inside the decal: {decal:?}");
+    // seen from the axis, x > 0 is the right half of the picture
+    for p in [Projection::Spherical, Projection::Cylindrical] {
+        let row = picture(p, 1.0, 1);
+        assert!(row[1] < 0.05 && row[6] > 0.95, "{p:?}: {row:?}");
     }
 }

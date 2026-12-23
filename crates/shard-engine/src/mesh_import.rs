@@ -4,8 +4,11 @@
 use std::path::Path;
 
 use craft_mesh::{Limits, Scene};
-use texturecraft_geom::glam::{Vec2, Vec3};
-use texturecraft_geom::SubMesh;
+use texturecraft_geom::glam::{Vec2, Vec3, Vec4};
+use texturecraft_geom::{BaseColor, SubMesh};
+
+/// Base colour per material of a bake source (None where the file gives none).
+pub type BaseColors = Vec<Option<std::sync::Arc<BaseColor>>>;
 
 pub const EXTENSIONS: [&str; 13] = ["fbx", "gltf", "glb", "obj", "ply", "stl", "3mf", "dae", "abc", "usd", "usda", "usdc", "usdz"];
 
@@ -14,16 +17,17 @@ fn is_usd(path: &Path) -> bool {
 }
 
 /// `high`: a bake source (millions of triangles), read without the low-poly checks and UV unwrap.
-fn read_usd(path: &Path, high: bool) -> Result<texturecraft_geom::Mesh, String> {
+fn read_usd(path: &Path, high: bool) -> Result<(texturecraft_geom::Mesh, BaseColors), String> {
     let err = |e: texturecraft_formats::FormatError| format!("{}: {e}", path.display());
-    let mut mesh = if high {
+    let (mut mesh, base) = if high {
         let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("mesh.usd");
-        let mut m = texturecraft_formats::mesh_import::import_high_poly_bytes(name, &bytes).map_err(err)?.mesh;
+        let h = texturecraft_formats::mesh_import::import_high_poly_bytes(name, &bytes).map_err(err)?;
+        let mut m = h.mesh;
         m.compute_tangents();
-        m
+        (m, h.base_color.into_iter().map(|c| c.map(std::sync::Arc::new)).collect())
     } else {
-        texturecraft_formats::mesh_import::import_mesh(path).map_err(err)?.mesh
+        (texturecraft_formats::mesh_import::import_mesh(path).map_err(err)?.mesh, Vec::new())
     };
     let names = usd_object_names(path);
     for s in &mut mesh.submeshes {
@@ -31,7 +35,7 @@ fn read_usd(path: &Path, high: bool) -> Result<texturecraft_geom::Mesh, String> 
             s.name = n.clone();
         }
     }
-    Ok(mesh)
+    Ok((mesh, base))
 }
 
 /// Parts are named after their object, like the other formats: DCCs write an object as an Xform holding one Mesh
@@ -69,12 +73,18 @@ fn read_usd_layer(path: &Path) -> Option<craft_usd::scene::Layer> {
     craft_usd::scene::read_layer(&bytes).ok()
 }
 
-/// A high-poly mesh file as the baker's mesh (world space, a submesh per part).
-pub fn read_geom(path: &Path) -> Result<texturecraft_geom::Mesh, String> {
+/// A high-poly mesh file as the baker's mesh (world space, a submesh per part) with its material colours.
+pub fn read_geom(path: &Path) -> Result<(texturecraft_geom::Mesh, BaseColors), String> {
     if is_usd(path) {
         return read_usd(path, true);
     }
-    to_geom(&read_scene(path)?)
+    let scene = read_scene(path)?;
+    let base = scene
+        .materials
+        .iter()
+        .map(|m| Some(std::sync::Arc::new(BaseColor { factor: Vec4::from(m.base_color), width: 0, height: 0, texels: Vec::new() })))
+        .collect();
+    Ok((to_geom(&scene)?, base))
 }
 
 /// The baker's mesh as project-scene meshes: one per submesh, UVs back to v up.
@@ -128,6 +138,7 @@ pub fn to_geom(scene: &Scene) -> Result<texturecraft_geom::Mesh, String> {
     g.materials = if scene.materials.is_empty() { vec!["Material".into()] } else { scene.materials.iter().map(|m| m.name.clone()).collect() };
     let instances = scene.instances(&Limits::default()).map_err(|e| e.to_string())?;
     let node_name = |mesh: usize| scene.nodes.iter().find(|n| n.mesh == Some(mesh)).map(|n| n.name.clone()).unwrap_or_else(|| scene.meshes[mesh].name.clone());
+    let colored = scene.meshes.iter().any(|m| !m.colors.is_empty());
     for (mi, world) in instances {
         let m = &scene.meshes[mi];
         let name = node_name(mi);
@@ -142,6 +153,9 @@ pub fn to_geom(scene: &Scene) -> Result<texturecraft_geom::Mesh, String> {
                     g.positions.push(Vec3::new(p[0] as f32, p[1] as f32, p[2] as f32));
                     g.normals.push(n.map(|n| Vec3::new(n[0] as f32, n[1] as f32, n[2] as f32)).unwrap_or(Vec3::ZERO));
                     g.uvs.push(Vec2::new(uv[0], uv[1]));
+                    if colored {
+                        g.colors.push(m.colors.get(c.position as usize).map_or(Vec4::ONE, |c| Vec4::from(*c)));
+                    }
                 }
             }
             let count = g.indices.len() as u32 - start;
@@ -203,7 +217,7 @@ pub fn to_scene(scene: &Scene) -> Result<shard_formats::assbin::Scene, String> {
 
 /// A mesh file as the app's mesh: one texture set per material, centred and scaled like an imported project.
 pub fn load_mesh(path: &Path) -> Result<crate::mesh::Mesh, String> {
-    let scene = if is_usd(path) { geom_to_scene(&read_usd(path, false)?) } else { to_scene(&read_scene(path)?)? };
+    let scene = if is_usd(path) { geom_to_scene(&read_usd(path, false)?.0) } else { to_scene(&read_scene(path)?)? };
     if scene.meshes.is_empty() {
         return Err(format!("{}: no triangles", path.display()));
     }

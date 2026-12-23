@@ -74,6 +74,12 @@ pub struct ProjSpec {
     pub repeat: bool,
 }
 
+/// Projections placed in the scene by a projector (the others follow the UVs).
+pub fn is_3d(p: shard_model::Projection) -> bool {
+    use shard_model::Projection;
+    matches!(p, Projection::Planar | Projection::Triplanar | Projection::Spherical | Projection::Cylindrical)
+}
+
 impl ProjSpec {
     pub fn of(f: &shard_model::Fill) -> Self {
         ProjSpec { kind: f.projection, projector: f.projector, repeat: f.uv.wrap != 0 }
@@ -81,7 +87,7 @@ impl ProjSpec {
 }
 
 /// Rotation (world = R * local) of the Euler angles of a projector. Qt order: roll (Z), pitch (X), yaw (Y).
-fn projector_rotation(e: [f32; 3]) -> [[f32; 3]; 3] {
+pub fn projector_rotation(e: [f32; 3]) -> [[f32; 3]; 3] {
     let (sx, cx) = e[0].sin_cos();
     let (sy, cy) = e[1].sin_cos();
     let (sz, cz) = e[2].sin_cos();
@@ -134,7 +140,7 @@ pub struct ProjPrep {
     position: [f32; 3],
     size: [f32; 3],
     repeat: bool,
-    planar: bool,
+    kind: shard_model::Projection,
     planar_mode: u32,
     pw: f32,
 }
@@ -144,7 +150,7 @@ impl ProjPrep {
     pub fn new(spec: &ProjSpec) -> Option<ProjPrep> {
         use shard_model::Projection;
         let pr = spec.projector?;
-        if !matches!(spec.kind, Projection::Planar | Projection::Triplanar) {
+        if !is_3d(spec.kind) {
             return None;
         }
         // experiment knobs, read once
@@ -176,7 +182,7 @@ impl ProjPrep {
                 (pr.size[2] * kn.k).abs().max(1e-6),
             ],
             repeat: pr.wrap != 0,
-            planar: spec.kind == Projection::Planar,
+            kind: spec.kind,
             planar_mode: kn.planar,
             pw: kn.pw,
         })
@@ -224,7 +230,19 @@ impl ProjPrep {
         // up pointing along +y on the side faces (fitted per half axis against a tri-planar mask exported by
         // Painter, correlation 0.92 - 0.997): +x faces u = -z, -x faces u = +z, +z faces u = +x, -z faces
         // u = -x, v = -y; top / bottom faces u = +x, v = +/-z.
-        if self.planar {
+        use shard_model::Projection;
+        if matches!(self.kind, Projection::Spherical | Projection::Cylindrical) {
+            // once around the projector's Y axis is the width of the picture, its centre facing +z
+            let u = c[0].atan2(c[2]) / std::f32::consts::TAU;
+            let v = if self.kind == Projection::Cylindrical {
+                -c[1]
+            } else {
+                let len = (c[0] * c[0] + c[1] * c[1] + c[2] * c[2]).sqrt().max(1e-9);
+                -(c[1] / len).clamp(-1.0, 1.0).asin() / std::f32::consts::PI
+            };
+            return Taps { count: 1, uv: [look(u, v), (0.0, 0.0), (0.0, 0.0)], weight: [1.0, 0.0, 0.0] };
+        }
+        if self.kind == Projection::Planar {
             // experiment: SHARD_PLANAR bit0 swaps the axes, bit1 flips u, bit2 flips v (default 0)
             let m = self.planar_mode;
             let (a, b) = if m & 1 != 0 { (-c[1], c[0]) } else { (c[0], -c[1]) };
@@ -318,7 +336,7 @@ fn rendered_field(
     let img = maps.render_graph(p, output, rw, rh, None)?;
     // a 3D projector places the texture exactly; without one the old bbox-normalised tri-planar is an
     // experiment (SHARD_TRIPLANAR)
-    let surface = if spec.projector.is_some() && matches!(spec.kind, shard_model::Projection::Planar | shard_model::Projection::Triplanar)
+    let surface = if spec.projector.is_some() && is_3d(spec.kind)
         && std::env::var_os("SHARD_NO_PROJECTOR").is_none()
     {
         maps.surface(w, h)

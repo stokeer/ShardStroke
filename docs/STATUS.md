@@ -25,24 +25,24 @@ Codenames: **Umbra** (painting), **Penumbra** (procedural authoring), **Chimera*
 | TXS. Texture sets and channels | 23 | 4 | 6 | 1 |  | 12 |  |
 | LYR. Layer stack | 30 | 6 | 10 | 1 |  | 13 |  |
 | BLD. Blend modes | 10 | 6 | 1 |  |  | 3 |  |
-| EFX. Effects | 25 | 7 | 5 | 6 | 1 | 4 | 2 |
-| PRO. Projections | 11 | 1 | 2 |  |  | 8 |  |
-| TLS. Painting tools | 22 |  | 5 | 1 |  | 16 |  |
+| EFX. Effects | 25 | 7 | 6 | 6 | 1 | 3 | 2 |
+| PRO. Projections | 11 | 1 | 5 |  |  | 5 |  |
+| TLS. Painting tools | 22 |  | 8 | 1 |  | 13 |  |
 | BRS. Brushes, alphas, stencils | 12 |  | 6 |  | 1 | 5 |  |
 | SUB. Procedurals (Chimera) | 18 | 5 | 3 | 5 |  | 5 |  |
 | RES. Resources and shelf | 13 | 3 | 3 |  |  | 7 |  |
-| BAK. Mesh map baking | 19 | 1 | 4 | 5 |  | 9 |  |
-| VPT. Viewport, camera and display | 21 | 1 | 9 |  |  | 11 |  |
-| RND. Shaders and rendering | 11 | 2 |  |  |  | 9 |  |
+| BAK. Mesh map baking | 19 | 4 | 10 | 5 |  |  |  |
+| VPT. Viewport, camera and display | 21 | 1 | 11 |  |  | 9 |  |
+| RND. Shaders and rendering | 11 | 3 |  |  |  | 8 |  |
 | CLR. Color management | 6 |  | 1 |  |  | 5 |  |
 | EXP. Export | 12 |  | 5 |  |  | 7 |  |
 | UI. Interface | 20 | 1 | 16 |  |  | 3 |  |
 | SCR. Scripting and plugins | 5 |  | 1 |  |  | 4 |  |
 | PRF. Performance and engine | 8 | 4 | 2 |  |  | 2 |  |
 | PLS. Beyond the reference | 18 | 1 | 6 |  |  | 9 | 2 |
-| **Total** | **307** | **44** | **91** | **19** | **4** | **145** | **4** |
+| **Total** | **307** | **48** | **106** | **19** | **4** | **126** | **4** |
 
-Coverage (done, partial, approx or read): 158/307 (51%). Only `done`: 44/307.
+Coverage (done, partial, approx or read): 177/307 (58%). Only `done`: 48/307.
 
 ## PRJ. Projects and files
 
@@ -161,7 +161,7 @@ Coverage (done, partial, approx or read): 158/307 (51%). Only `done`: 44/307.
 | EFX-05 | Fill: font / text and vector sources (SVG) | `planned` |
 | EFX-06 | Fill: UV transformations (tiling, rotation, offset, wrap, scale mode) | `done` |
 | EFX-07 | Fill: filtering (nearest, bilinear, bilinear HQ) | `partial` |
-| EFX-08 | Fill: projections beyond UV | `planned` |
+| EFX-08 | Fill: projections beyond UV | `partial` |
 | EFX-09 | Fill: symmetry | `planned` |
 | EFX-10 | Procedural source: resolution override and factor | `done` |
 | EFX-11 | Procedural source: color space per output | `partial` |
@@ -187,13 +187,13 @@ Coverage (done, partial, approx or read): 158/307 (51%). Only `done`: 44/307.
 | PRO-01 | UV projection | `done` |
 | PRO-02 | Planar | `partial` |
 | PRO-03 | Tri-planar (parameters, manipulators) | `partial` |
-| PRO-04 | Spherical | `planned` |
-| PRO-05 | Cylindrical (cap removal) | `planned` |
+| PRO-04 | Spherical | `partial` |
+| PRO-05 | Cylindrical (cap removal) | `partial` |
 | PRO-06 | UV set to UV set | `planned` |
 | PRO-07 | Fill (mesh data, match per UV tile) | `planned` |
 | PRO-08 | Warp (grid, decal, warp to geometry) | `planned` |
 | PRO-09 | Shape crop, depth and backface culling | `planned` |
-| PRO-10 | Projection manipulators (Q, W, E, R, T, surface tool) | `planned` |
+| PRO-10 | Projection manipulators (Q, W, E, R, T, surface tool) | `partial` |
 | PRO-11 | Physical projection by collision (3D plane in the scene) | `planned` |
 
 ## TLS. Painting tools
@@ -211,15 +211,15 @@ Coverage (done, partial, approx or read): 158/307 (51%). Only `done`: 44/307.
 | TLS-09 | Physical paint / eraser / projection (Ctrl+1, 2, 3) | `planned` |
 | TLS-10 | Paint, erase, smudge, filled and ribbon along a path | `planned` |
 | TLS-11 | Quick mask (Y, U, Ctrl+Shift+I) | `planned` |
-| TLS-12 | Mirror and radial symmetry (L), offset, panel | `planned` |
-| TLS-13 | Lazy mouse (D), straight lines (Shift+LMB), resume stroke (A) | `planned` |
+| TLS-12 | Mirror and radial symmetry (L), offset, panel | `partial` |
+| TLS-13 | Lazy mouse (D), straight lines (Shift+LMB), resume stroke (A) | `partial` |
 | TLS-14 | Pen / tablet: pressure on size and flow, curves, minimums | `partial` |
 | TLS-15 | Size / hardness / flow / rotation with the mouse (Ctrl+RMB / Ctrl+LMB), `[` `]` | `partial` |
 | TLS-16 | Invert grayscale (X), ignore stencil (N) | `planned` |
 | TLS-17 | Paint in a mask (automatic tool switch, brush color follows the mask) | `planned` |
 | TLS-18 | Replay of the strokes of imported projects | `approx` |
 | TLS-19 | Pause the engine (Shift+Esc) | `planned` |
-| TLS-20 | Skew correction painting (low poly in the bake) | `planned` |
+| TLS-20 | Skew correction painting (low poly in the bake) | `partial` |
 | TLS-21 | Texture set selection by click (Ctrl+Alt+RMB), warning when painting another set | `planned` |
 | TLS-22 | Select UV chunks / elements to paint | `planned` |
 
@@ -288,22 +288,22 @@ Coverage (done, partial, approx or read): 158/307 (51%). Only `done`: 44/307.
 | BAK-01 | Read the baked mesh maps of a project (normal, AO, curvature, position, ID...) | `done` |
 | BAK-02 | Normal baker | `approx` |
 | BAK-03 | World space normal baker | `approx` |
-| BAK-04 | ID baker (color / material / mesh) | `planned` |
+| BAK-04 | ID baker (color / material / mesh) | `partial` |
 | BAK-05 | Ambient occlusion baker (rays, distances, spread, ground plane...) | `approx` |
 | BAK-06 | Curvature baker (from mesh / from normal map) | `approx` |
 | BAK-07 | Position baker | `approx` |
-| BAK-08 | Thickness baker | `planned` |
-| BAK-09 | Height baker | `planned` |
-| BAK-10 | Bent normals baker | `planned` |
-| BAK-11 | Opacity baker | `planned` |
-| BAK-12 | Common settings: size, anti-aliasing, dilation, high poly, match by name, suffixes | `partial` |
+| BAK-08 | Thickness baker | `partial` |
+| BAK-09 | Height baker | `partial` |
+| BAK-10 | Bent normals baker | `partial` |
+| BAK-11 | Opacity baker | `partial` |
+| BAK-12 | Common settings: size, anti-aliasing, dilation, high poly, match by name, suffixes | `done` |
 | BAK-13 | Cage: distance, front / rear, relative to bounding box, auto cage | `partial` |
 | BAK-14 | Skew correction: painting, edge protection, auto re-bake | `partial` |
 | BAK-15 | Bake mode: split 3D / 2D, list of bakers, log, preview | `partial` |
-| BAK-16 | Baking per UV tile / selection, sync between texture sets, link groups | `planned` |
-| BAK-17 | GPU ray tracing | `planned` |
-| BAK-18 | High-poly cache, save the preprocessed scene | `planned` |
-| BAK-19 | Continuous re-bake per map | `planned` |
+| BAK-16 | Baking per UV tile / selection, sync between texture sets, link groups | `partial` |
+| BAK-17 | GPU ray tracing | `partial` |
+| BAK-18 | High-poly cache, save the preprocessed scene | `done` |
+| BAK-19 | Continuous re-bake per map | `done` |
 
 ## VPT. Viewport, camera and display
 
@@ -311,7 +311,7 @@ Coverage (done, partial, approx or read): 158/307 (51%). Only `done`: 44/307.
 |---|---|---|
 | VPT-01 | 3D viewport: orbit (Alt+LMB), pan (Alt+MMB), zoom (Alt+RMB / wheel), show entire mesh (F) | `done` |
 | VPT-02 | Display modes: channel (C), material (M), mesh map (B) | `partial` |
-| VPT-03 | 2D (UV) viewport: 3D / 2D layouts (F1 to F4), painting in 2D | `planned` |
+| VPT-03 | 2D (UV) viewport: 3D / 2D layouts (F1 to F4), painting in 2D | `partial` |
 | VPT-04 | Camera: FOV, focal length, orthographic (F5, F6), focus distance, aperture, presets | `planned` |
 | VPT-05 | Project cameras and navigation | `planned` |
 | VPT-06 | Environment: HDRI, rotation, exposure, blur, opacity, alignment | `partial` |
@@ -320,7 +320,7 @@ Coverage (done, partial, approx or read): 158/307 (51%). Only `done`: 44/307.
 | VPT-09 | Anti-aliasing (MSAA 4x done; temporal and accumulation to come) | `partial` |
 | VPT-10 | Subsurface scattering in the viewport | `planned` |
 | VPT-11 | Post effects: depth of field, bloom, glare, lens flare, chromatic aberration, vignette, sharpen, film grain | `partial` |
-| VPT-12 | Wireframe, grid, UV seams, camera frame overlay | `planned` |
+| VPT-12 | Wireframe, grid, UV seams, camera frame overlay | `partial` |
 | VPT-13 | Display settings window | `partial` |
 | VPT-14 | Texture filtering (mipmaps, anisotropic, mip bias), quality, virtual textures | `partial` |
 | VPT-15 | Solo channel view (R, G, B, A), HDR, grayscale | `planned` |
@@ -345,7 +345,7 @@ Coverage (done, partial, approx or read): 158/307 (51%). Only `done`: 44/307.
 | RND-08 | Baked AO applied to indirect light | `done` |
 | RND-09 | Parallax occlusion mapping, bent normals in shading | `planned` |
 | RND-11 | Import custom shaders (GLSL) | `planned` |
-| RND-12 | Neutral material in bake previews | `planned` |
+| RND-12 | Neutral material in bake previews | `done` |
 
 ## CLR. Color management
 

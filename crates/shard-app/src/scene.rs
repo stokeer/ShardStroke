@@ -50,6 +50,25 @@ impl Camera {
 /// Resolution of every texture set's paint target.
 pub const TEX_SIZE: u32 = 1024;
 
+/// Where the texture square of the 2D view is, in the window's NDC.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Flat {
+    pub min: Vec2,
+    pub max: Vec2,
+}
+
+impl Flat {
+    /// Texture position (0..1, v down) of a window position.
+    pub fn uv(&self, ndc: Vec2) -> Vec2 {
+        let t = (ndc - self.min) / (self.max - self.min);
+        Vec2::new(t.x, 1.0 - t.y)
+    }
+
+    pub fn ndc(&self, uv: Vec2) -> Vec2 {
+        self.min + Vec2::new(uv.x, 1.0 - uv.y) * (self.max - self.min)
+    }
+}
+
 pub struct Scene {
     /// Shared with the background compositions (a job takes a reference, not a copy of the mesh).
     pub mesh: std::sync::Arc<Mesh>,
@@ -61,6 +80,8 @@ pub struct Scene {
     pub mesh_name: String,
     /// File the mesh was loaded from when it is a loose mesh (not a project scene).
     pub mesh_path: Option<std::path::PathBuf>,
+    /// Loose meshes are loaded with every UV tile as a texture set of its own.
+    pub split_uv_tiles: bool,
     /// Texture set receiving paint (only triangles of this set are painted, like in Painter).
     pub active_set: usize,
     /// Texture sets hidden in the viewport (bit per set): not drawn, and the brush and the eyedropper see
@@ -76,6 +97,17 @@ pub struct Scene {
     pub live_color: bool,
     pub live_aux: bool,
     pub live_height: bool,
+    /// Mirror symmetry (L): every stamp is laid again mirrored through the plane x = 0 of the scene, like the
+    /// recorded `duplicateMatrix` the replay applies.
+    pub symmetry: bool,
+    /// Lazy mouse (D): the brush trails the pointer by this many pixels.
+    pub lazy: bool,
+    pub lazy_distance: f32,
+    /// Set while a stroke is painted in the 2D view: stamps go straight to the texture.
+    pub flat: Option<Flat>,
+    pub last_flat: Option<Vec2>,
+    /// Surface point under the last stamp (where a Shift + click straight line starts).
+    pub last_hit: Option<Vec3>,
     /// The brush's alpha image for the live preview, and the brush alpha it was made for.
     alpha_img: Option<(Option<&'static str>, [f32; 3], std::sync::Arc<Vec<f32>>, u32)>,
 }
@@ -118,6 +150,7 @@ impl Scene {
             cam: Camera::new(),
             mesh_name: "Sphere".into(),
             mesh_path: None,
+            split_uv_tiles: true,
             active_set: 0,
             hidden_sets: 0,
             isolated: None,
@@ -127,6 +160,12 @@ impl Scene {
             live_color: true,
             live_aux: false,
             live_height: false,
+            symmetry: false,
+            lazy: false,
+            lazy_distance: 25.0,
+            flat: None,
+            last_flat: None,
+            last_hit: None,
             alpha_img: None,
         }
     }
@@ -221,11 +260,12 @@ impl Scene {
 
     pub fn load_mesh(&mut self, path: &Path) -> Result<(), String> {
         let obj = path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("obj"));
-        self.mesh = std::sync::Arc::new(match shard_engine::mesh_import::load_mesh(path) {
+        let mesh = match shard_engine::mesh_import::load_mesh(path) {
             Ok(m) => m,
             Err(_) if obj => Mesh::load_obj(path)?,
             Err(e) => return Err(e),
-        });
+        };
+        self.mesh = std::sync::Arc::new(if self.split_uv_tiles { mesh.split_uv_tiles() } else { mesh });
         self.mesh_path = Some(path.to_path_buf());
         self.mesh_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("mesh").to_string();
         self.reset_texture_sets();
@@ -288,13 +328,25 @@ impl Scene {
     }
 
     fn stamp_ndc(&mut self, aspect: f32, vp_px: (f32, f32), ndc: Vec2, size: f32, flow: f32, angle: f32) -> bool {
+        if let Some(f) = self.flat {
+            let uv = f.uv(ndc);
+            let px = (f.max.x - f.min.x) * 0.5 * vp_px.0;
+            self.last_flat = Some(uv);
+            self.stamp_flat(uv, self.brush.radius * size / px.max(1.0), flow, angle);
+            return true;
+        }
         let (o, d) = self.cam.ray(aspect, ndc);
         let Some(hit) = self.hit(o, d) else { return false };
         let eye = self.cam.eye();
         let dist = (hit.point - eye).length();
         let world_per_px = 2.0 * (self.cam.fov.clamp(5.0, 120.0).to_radians() * 0.5).tan() * dist / vp_px.1.max(1.0);
         let r = (self.brush.radius * size * world_per_px).max(1e-5);
-        self.stamp_surface(hit.point, r, d, flow, angle);
+        self.last_hit = Some(hit.point);
+        self.stamp_surface(hit.point, r, d, flow, angle, false);
+        if self.symmetry {
+            let m = Vec3::new(-1.0, 1.0, 1.0);
+            self.stamp_surface(hit.point * m, r, d * m, flow, angle, true);
+        }
         true
     }
 
@@ -310,13 +362,57 @@ impl Scene {
         self.alpha_img.as_ref().map(|a| (a.2.clone(), a.3))
     }
 
-    fn stamp_surface(&mut self, centre: Vec3, r: f32, view_dir: Vec3, flow: f32, angle: f32) {
+    /// One stamp in texture space: `r` is a fraction of the texture's width.
+    fn stamp_flat(&mut self, uv: Vec2, r: f32, flow: f32, angle: f32) {
+        let (brush, tool, alpha) = (self.brush, self.tool, self.preview_alpha());
+        let (live_color, live_aux, live_height) = (self.live_color, self.live_aux, self.live_height);
+        let Some(t) = self.texs.get_mut(self.active_set) else { return };
+        let (w, h) = (t.w as f32, t.h as f32);
+        let (c, r) = (uv * Vec2::new(w, h), (r * w).max(0.75));
+        let reach = if alpha.is_some() { r * std::f32::consts::SQRT_2 } else { r };
+        let (x0, x1) = ((c.x - reach).floor().max(0.0) as i64, (c.x + reach).ceil().min(w - 1.0) as i64);
+        let (y0, y1) = ((c.y - reach).floor().max(0.0) as i64, (c.y + reach).ceil().min(h - 1.0) as i64);
+        if x1 < x0 || y1 < y0 {
+            return;
+        }
+        let (sa, ca) = angle.sin_cos();
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                let (dx, dy) = (x as f32 + 0.5 - c.x, c.y - (y as f32 + 0.5));
+                let shape = match &alpha {
+                    None => crate::paint::falloff((dx * dx + dy * dy).sqrt() / r, brush.hardness),
+                    Some((img, side)) => {
+                        let (xr, yr) = (dx * ca + dy * sa, -dx * sa + dy * ca);
+                        sample_alpha(img, *side, 0.5 + xr / (2.0 * r), 0.5 - yr / (2.0 * r))
+                    }
+                };
+                let a = (shape * brush.flow * flow * brush.opacity).clamp(0.0, 1.0);
+                if a <= 0.0 {
+                    continue;
+                }
+                let (x, y) = (x as u32, y as u32);
+                if live_color {
+                    t.blend_texel(x, y, a, brush.color, tool);
+                }
+                if live_aux {
+                    t.blend_aux(x, y, a, brush.roughness, brush.metallic);
+                }
+                if let (true, Some(v)) = (live_height, brush.height) {
+                    t.blend_height(x, y, a, v);
+                }
+            }
+        }
+        t.touch(x0 as u32, y0 as u32, x1 as u32 + 1, y1 as u32 + 1);
+    }
+
+    fn stamp_surface(&mut self, centre: Vec3, r: f32, view_dir: Vec3, flow: f32, angle: f32, mirrored: bool) {
         let brush = self.brush;
         let tool = self.tool;
         let alpha = self.preview_alpha();
         let forward = (self.cam.target - self.cam.eye()).normalize_or_zero();
         let right = forward.cross(Vec3::Y).normalize_or_zero();
         let up = right.cross(forward);
+        let (right, up) = if mirrored { (right * Vec3::new(-1.0, 1.0, 1.0), up * Vec3::new(-1.0, 1.0, 1.0)) } else { (right, up) };
         let (sa, ca) = angle.sin_cos();
         let reach = if alpha.is_some() { r * std::f32::consts::SQRT_2 } else { r };
         let r2 = reach * reach;

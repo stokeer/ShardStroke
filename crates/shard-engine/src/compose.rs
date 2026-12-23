@@ -520,6 +520,27 @@ impl SetMaps<'_> {
                     continue;
                 }
             }
+            if matches!(id.as_str(), "mesh_world_space_tangent" | "mesh_world_space_normal") {
+                if let Some(mesh) = self.mesh {
+                    inputs.push((q.to_string(), std::sync::Arc::new(crate::raster::frame_map(mesh, self.set_index, w, h, id.ends_with("tangent")))));
+                }
+                continue;
+            }
+            // the channel inputs of a material filter: unconnected they read black, and a black normal has no light
+            if let Some(c) = content {
+                let neutral: Option<&[f32]> = match id.as_str() {
+                    "normal" => Some(&[0.5, 0.5, 1.0]),
+                    "height" => Some(&[0.5]),
+                    "roughness" => Some(&[0.3]),
+                    "glossiness" => Some(&[0.7]),
+                    "metallic" => Some(&[0.0]),
+                    _ => None,
+                };
+                if let Some(v) = neutral {
+                    inputs.push((q.to_string(), std::sync::Arc::new(shard_compose::Image::filled(c.w, c.h, v))));
+                    continue;
+                }
+            }
             if let Some(m) = mesh_map_of(&id) {
                 let t_m = std::time::Instant::now();
                 if let Some(img) = shard_compose::MeshMaps::mesh_map(self, m) {

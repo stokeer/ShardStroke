@@ -245,7 +245,7 @@ fn surface(h: Hit, d: vec3<f32>) -> Surf {
     let r = 1.0 / max(abs(du1.x * du2.y - du2.x * du1.y), 1e-12) * sign(du1.x * du2.y - du2.x * du1.y + 1e-20);
     let tt = normalize((e1 * du2.y - e2 * du1.y) * r + vec3<f32>(1e-6));
     let bb = normalize((e2 * du1.x - e1 * du2.x) * r + vec3<f32>(1e-6));
-    mapped = tt * nt.x + bb * nt.y * p.misc.w + n * max(nt.z, 0.05);
+    mapped = tt * nt.x - bb * nt.y * p.misc.w + n * max(nt.z, 0.05);
   }
   s.n = normalize(mapped);
   if (dot(s.n, ng) < 0.0) { s.n = normalize(s.n - ng * dot(s.n, ng) * 1.01); }

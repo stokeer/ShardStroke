@@ -1125,11 +1125,13 @@ impl shard_compose::StrokeRaster for SetStrokes<'_> {
                 let r_px = (diameter * 0.5 * wf * k2d).max(0.75);
                 let step_px = (b.spacing.max(0.01) * 2.0 * r_px).max(0.5);
                 let pts: Vec<(f32, f32)> = stroke.keys.iter().map(|k| (k.pos[0] * wf, (1.0 - k.pos[1]) * hf)).collect();
+                let pen = |i: usize| if no_pressure { 1.0 } else { stroke.pressure.get(i).copied().unwrap_or(1.0).clamp(0.0, 1.0) };
+                let scaled = |on: bool, min: f32, p: f32| if on { min + (1.0 - min) * p } else { 1.0 };
                 let mut rng = StampRng::new(stroke.seed);
-                let mut stamp2d = |cx: f32, cy: f32, heading: f32, cov: &mut Vec<f32>, touched: &mut Vec<u32>| {
+                let mut stamp2d = |cx: f32, cy: f32, heading: f32, press: f32, cov: &mut Vec<f32>, touched: &mut Vec<u32>| {
                     let r = [rng.next(), rng.next(), rng.next()];
-                    let rr = r_px * (1.0 - b.size_jitter.clamp(0.0, 1.0) * r[0]);
-                    let flow = b.flow * (1.0 - b.flow_jitter.clamp(0.0, 1.0) * r[1]);
+                    let rr = r_px * (1.0 - b.size_jitter.clamp(0.0, 1.0) * r[0]) * scaled(b.pressure_size, b.pressure_size_min, press);
+                    let flow = b.flow * (1.0 - b.flow_jitter.clamp(0.0, 1.0) * r[1]) * scaled(b.pressure_flow, b.pressure_flow_min, press);
                     let mut angle = knobs.rot_sign * (b.rotation + b.rotation_jitter * (2.0 * r[2] - 1.0));
                     if b.follow_path {
                         angle += heading + knobs.follow_base;
@@ -1165,7 +1167,7 @@ impl shard_compose::StrokeRaster for SetStrokes<'_> {
                     let (px, py) = pts[i];
                     if i == 0 {
                         let h0 = pts.get(1).map(|n| (-(n.1 - py)).atan2(n.0 - px)).unwrap_or(0.0);
-                        stamp2d(px, py, h0, &mut cov, &mut touched);
+                        stamp2d(px, py, h0, pen(0), &mut cov, &mut touched);
                         continue;
                     }
                     let (qx, qy) = pts[i - 1];
@@ -1175,7 +1177,7 @@ impl shard_compose::StrokeRaster for SetStrokes<'_> {
                     let mut d = step_px - carry;
                     while d <= len {
                         let t = d / len.max(1e-9);
-                        stamp2d(qx + sx * t, qy + sy * t, heading, &mut cov, &mut touched);
+                        stamp2d(qx + sx * t, qy + sy * t, heading, pen(i - 1) + (pen(i) - pen(i - 1)) * t, &mut cov, &mut touched);
                         d += step_px;
                     }
                     carry = len - (d - step_px);

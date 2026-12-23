@@ -9,9 +9,11 @@
 
 pub mod bitmaps;
 pub mod bake;
+pub mod high_cache;
 pub mod chimera;
 pub mod mesh_import;
 pub mod compose;
+pub mod curvature;
 pub mod measure;
 pub mod mesh;
 pub mod oracle;

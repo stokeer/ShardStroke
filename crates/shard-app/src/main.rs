@@ -22,6 +22,7 @@ mod oidn;
 mod pathtrace;
 mod stats;
 mod outline;
+mod bake_shapes;
 mod renderer;
 mod scene;
 mod theme;
@@ -323,6 +324,20 @@ fn render_graph_preview(r: &mut Renderer, p: &mut renderer::Preview, gui: &mut G
     }
 }
 
+/// Point the 2D view at the texture the 3D view samples.
+fn share_texture(r: &Renderer, gui: &mut Gui, st: &mut AppState, last: &mut Option<wgpu::Texture>) {
+    if st.uv.layout == ui::uv::ViewLayout::Only3d {
+        return;
+    }
+    let Some(t) = r.shown_texture(st.active()) else { return };
+    if last.as_ref() != Some(t) {
+        let v = t.create_view(&wgpu::TextureViewDescriptor::default());
+        st.uv.image = Some(gui.native_texture(&r.device, &v, st.uv.image));
+        *last = Some(t.clone());
+        gui.ctx.request_repaint();
+    }
+}
+
 fn apply_cmds(r: &mut Renderer, st: &mut AppState) {
     for c in std::mem::take(&mut st.render_cmds) {
         match c {
@@ -331,6 +346,8 @@ fn apply_cmds(r: &mut Renderer, st: &mut AppState) {
             RenderCmd::SetNormal(i, w, h, data) => r.set_normal(i, w, h, &data),
             RenderCmd::FaceNormals(on) => r.face_normals = on,
             RenderCmd::SetEmissive(i, w, h, data) => r.set_emissive(i, w, h, &data),
+            RenderCmd::Neutral(on) => r.neutral = on,
+            RenderCmd::BakeShapes(s) => r.set_bake_shapes(s),
         }
     }
 }
@@ -379,11 +396,33 @@ fn run_shot(args: &Args) -> Result<(), String> {
         out = gui.ctx.run(raw(), |c| st.draw(c));
     }
     trace("thumbnails settled");
-    // SHARD_SHOT_BAKE=1: the picture in BAKE mode (F8)
+    // SHARD_SHOT_2D=both|2d: with the 2D view; SHARD_SHOT_PROJECTION=1..4: a checker fill in that projection
+    if let Some(k) = std::env::var("SHARD_SHOT_PROJECTION").ok().and_then(|v| v.parse().ok()) {
+        st.projection_shot(k);
+        out = gui.ctx.run(raw(), |c| st.draw(c));
+        gui.apply_textures(&r.device, &r.queue, &out);
+        st.wait_jobs();
+        out = gui.ctx.run(raw(), |c| st.draw(c));
+        gui.apply_textures(&r.device, &r.queue, &out);
+        out = gui.ctx.run(raw(), |c| st.draw(c));
+    }
+    if let Ok(v) = std::env::var("SHARD_SHOT_2D") {
+        st.set_view_layout(if v == "2d" { ui::uv::ViewLayout::Only2d } else { ui::uv::ViewLayout::Both });
+        gui.apply_textures(&r.device, &r.queue, &out);
+        r.sync_textures(&mut st.scene.texs);
+        share_texture(&r, &mut gui, &mut st, &mut None);
+        for _ in 0..2 {
+            out = gui.ctx.run(raw(), |c| st.draw(c));
+            gui.apply_textures(&r.device, &r.queue, &out);
+        }
+    }
+    // SHARD_SHOT_BAKE=1: the picture in BAKE mode (F8); "shapes": with the baking visualization of the high poly
+    // SHARD_SHOT_BAKE_HIGH, "map" / "neutral": that view, "skew" / "cage": a stroke of that map
     if let Ok(mode) = std::env::var("SHARD_SHOT_BAKE") {
         st.open_bake();
-        if mode == "skew" {
-            st.set_skew_painting(true);
+        st.bake_shot(&gui.ctx, &mode);
+        if mode == "skew" || mode == "cage" {
+            st.set_bake_painting(Some(if mode == "cage" { ui::bake::BakePaint::Cage } else { ui::bake::BakePaint::Skew }));
             out = gui.ctx.run(raw(), |c| st.draw(c));
             let c = st.scene.cam.center;
             let mut prev = None;
@@ -599,6 +638,10 @@ struct App {
     prev_ndc: Option<Vec2>,
     /// Pen or touch contact driving the left button.
     pen: Option<u64>,
+    /// Button dragging the 2D view (middle pans, Alt + right zooms) and where it went down.
+    flat_drag: Option<MouseButton>,
+    flat_from: Vec2,
+    flat_texture: Option<wgpu::Texture>,
     /// SHARD_TRACE_LATENCY: when the oldest pointer move not yet on screen arrived.
     moved_at: Option<std::time::Instant>,
     /// Pressure of a tablet driven through Wintab (its pen moves the cursor like a mouse).
@@ -632,13 +675,57 @@ impl App {
         Some((Vec2::new(cx / w * 2.0 - 1.0, 1.0 - cy / h * 2.0), w / h, (w, h)))
     }
 
+    /// Like `viewport_ndc` for the 2D view, with where its texture is.
+    fn flat_ndc(&self) -> Option<(Vec2, f32, (f32, f32), scene::Flat)> {
+        let g = self.gfx.as_ref()?;
+        let ppp = g.window.scale_factor() as f32;
+        let size = g.window.inner_size();
+        let (w, h) = (size.width.max(1) as f32, size.height.max(1) as f32);
+        let at = egui::pos2(self.cursor.x / ppp, self.cursor.y / ppp);
+        let flat = self.st.flat_at(at, egui::vec2(w / ppp, h / ppp))?;
+        if g.gui.ctx.layer_id_at(at).is_some_and(|l| l.order != egui::Order::Background) || g.gui.ctx.memory(|m| m.any_popup_open()) {
+            return None;
+        }
+        Some((Vec2::new(self.cursor.x / w * 2.0 - 1.0, 1.0 - self.cursor.y / h * 2.0), w / h, (w, h), flat))
+    }
+
+    /// The left button in the 2D view: true when it was for it.
+    fn flat_button(&mut self, down: bool) -> bool {
+        if !down {
+            return false;
+        }
+        let Some((ndc, aspect, vp, flat)) = self.flat_ndc() else { return false };
+        if self.mods.alt_key() {
+            return true;
+        }
+        self.st.scene.flat = Some(flat);
+        if self.mods.shift_key() && self.st.paint_line(aspect, vp, ndc, self.mods.control_key()) {
+            self.st.scene.flat = None;
+            return true;
+        }
+        self.left = true;
+        self.painting = true;
+        self.prev_ndc = self.st.paint_begin(aspect, vp, ndc);
+        true
+    }
+
     fn left_button(&mut self, down: bool, over_ui: bool) {
+        if self.flat_button(down) {
+            return;
+        }
         let quick = down && !over_ui && !self.mods.alt_key() && {
             let vp = self.viewport_ndc().map(|(ndc, aspect, _)| (ndc, aspect));
             self.st.quick_takes_click(vp)
         };
         if down && !over_ui && !quick {
             self.left = true;
+            if self.mods.shift_key() && !self.mods.alt_key() {
+                if let Some((ndc, aspect, vp)) = self.viewport_ndc() {
+                    if self.st.paint_line(aspect, vp, ndc, self.mods.control_key()) {
+                        return;
+                    }
+                }
+            }
             if !self.mods.alt_key() {
                 if let Some((ndc, aspect, vp)) = self.viewport_ndc() {
                     self.painting = true;
@@ -651,6 +738,7 @@ impl App {
             if self.painting {
                 self.st.end_stroke();
             }
+            self.st.scene.flat = None;
             self.painting = false;
             self.prev_ndc = None;
         }
@@ -664,6 +752,21 @@ impl App {
             self.moved_at = Some(std::time::Instant::now());
         }
         let d = self.cursor - self.last_cursor;
+        if let Some(b) = self.flat_drag {
+            let ppp = self.gfx.as_ref().map_or(1.0, |g| g.window.scale_factor() as f32);
+            if b == MouseButton::Right {
+                self.st.flat_zoom(1.0 - d.y * 0.01, egui::pos2(self.flat_from.x / ppp, self.flat_from.y / ppp));
+            } else {
+                self.st.flat_pan(egui::vec2(d.x, d.y) / ppp);
+            }
+            return;
+        }
+        if let (true, Some(_), Some(g)) = (self.painting, self.st.scene.flat, &self.gfx) {
+            let size = g.window.inner_size();
+            let (w, h) = (size.width.max(1) as f32, size.height.max(1) as f32);
+            self.prev_ndc = self.st.paint_move(w / h, (w, h), Vec2::new(at.x / w * 2.0 - 1.0, 1.0 - at.y / h * 2.0), self.prev_ndc);
+            return;
+        }
         let cam = &mut self.st.scene.cam;
         if self.mods.shift_key() && self.right {
             // Shift + right drag: rotate the environment (lighting, reflections, background)
@@ -870,6 +973,11 @@ impl ApplicationHandler for App {
                             self.st.scene.pressure = 1.0;
                         }
                     }
+                    MouseButton::Middle | MouseButton::Right if self.flat_drag.is_some() || (down && self.flat_ndc().is_some()) => {
+                        let nav = *button == MouseButton::Middle || self.mods.alt_key();
+                        self.flat_drag = (down && nav).then_some(*button);
+                        self.flat_from = self.cursor;
+                    }
                     MouseButton::Right => {
                         self.right = down && !over_ui;
                         if down {
@@ -901,6 +1009,14 @@ impl ApplicationHandler for App {
             }
             WindowEvent::Touch(t) => self.pen_event(t),
             WindowEvent::CursorLeft { .. } => self.st.pointer_px = None,
+            WindowEvent::MouseWheel { delta, .. } if self.flat_ndc().is_some() => {
+                let y = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => *y,
+                    MouseScrollDelta::PixelDelta(p) => p.y as f32 * 0.05,
+                };
+                let ppp = self.gfx.as_ref().map_or(1.0, |g| g.window.scale_factor() as f32);
+                self.st.flat_zoom(1.15f32.powf(y), egui::pos2(self.cursor.x / ppp, self.cursor.y / ppp));
+            }
             WindowEvent::MouseWheel { delta, .. } if !self.pointer_over_ui() => {
                 let y = match delta {
                     MouseScrollDelta::LineDelta(_, y) => *y,
@@ -934,6 +1050,10 @@ impl ApplicationHandler for App {
                         self.st.layer_action(ui::LayerAction::Group)
                     }
                     Key::Named(NamedKey::Delete) if !in_graph => self.st.layer_action(ui::LayerAction::Delete),
+                    Key::Named(NamedKey::F1) if !event.repeat => self.st.set_view_layout(ui::uv::ViewLayout::Both),
+                    Key::Named(NamedKey::F2) if !event.repeat => self.st.set_view_layout(ui::uv::ViewLayout::Only3d),
+                    Key::Named(NamedKey::F3) if !event.repeat => self.st.set_view_layout(ui::uv::ViewLayout::Only2d),
+                    Key::Named(NamedKey::F4) if !event.repeat && self.mods.is_empty() => self.st.swap_views(),
                     Key::Named(NamedKey::F8) if !event.repeat => self.st.open_bake(),
                     Key::Named(NamedKey::F9) if !event.repeat => self.st.set_painting(),
                     Key::Named(NamedKey::F10) if !event.repeat => self.st.set_rendering(),
@@ -983,6 +1103,12 @@ impl ApplicationHandler for App {
                     }
                     Key::Character("[") => b.radius = (b.radius * 0.8).max(1.0),
                     Key::Character("]") => b.radius = (b.radius * 1.25).min(256.0),
+                    Key::Character("l") | Key::Character("L") if !in_graph && self.mods.is_empty() && !event.repeat => {
+                        self.st.toggle_symmetry();
+                    }
+                    Key::Character("d") | Key::Character("D") if !in_graph && self.mods.is_empty() && !event.repeat => {
+                        self.st.toggle_lazy();
+                    }
                     Key::Character("1") if !in_graph => self.st.scene.tool = Tool::Paint,
                     Key::Character("2") if !in_graph => self.st.scene.tool = Tool::Eraser,
                     _ => {}
@@ -1071,6 +1197,7 @@ impl App {
             g.renderer.sync_textures(&mut self.st.scene.texs);
         }
         let t_sync = t_b.elapsed();
+        share_texture(&g.renderer, &mut g.gui, &mut self.st, &mut self.flat_texture);
         let aspect = (g.config.width as f32 / g.config.height.max(1) as f32).max(0.01);
         let vp = self.st.scene.cam.view_proj(aspect);
         let eye = self.st.scene.cam.eye();
@@ -1574,6 +1701,9 @@ fn main() {
         middle: false,
         prev_ndc: None,
         pen: None,
+        flat_drag: None,
+        flat_from: Vec2::ZERO,
+        flat_texture: None,
         moved_at: None,
         tablet: None,
         next_frame: None,

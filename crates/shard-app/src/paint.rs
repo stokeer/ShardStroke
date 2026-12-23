@@ -489,6 +489,19 @@ impl PaintTexture {
         self.full_dirty = true;
     }
 
+    /// [`PaintTexture::clear_paint`], returning what was painted (for undo).
+    pub fn clear_paint_recorded(&mut self) -> Vec<TileSnap> {
+        let ty = (self.h + TILE - 1) / TILE;
+        let tiles = (0..ty).flat_map(|y| (0..self.tiles_x()).map(move |x| (x, y))).map(|(x, y)| self.read_tile(x, y)).filter(|t| t.data.iter().any(|v| *v != 0)).collect();
+        self.clear_paint();
+        tiles
+    }
+
+    /// Whether any paint is left, after an undo.
+    pub fn recheck_paint(&mut self) {
+        self.painted = self.paint.chunks_exact(4).any(|p| p[3] != 0);
+    }
+
     fn base_at(&self, x: u32, y: u32) -> [u8; 3] {
         match &self.base {
             Base::Solid(c) => *c,

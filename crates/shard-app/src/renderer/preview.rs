@@ -59,7 +59,7 @@ fn sphere() -> (Vec<Vertex>, Vec<u32>) {
         for j in 0..=segs {
             let p = std::f32::consts::TAU * j as f32 / segs as f32;
             let n = [t.sin() * p.cos(), t.cos(), -t.sin() * p.sin()];
-            v.push(vertex(n, n, [2.0 * j as f32 / segs as f32, i as f32 / rings as f32]));
+            v.push(vertex(n, n, [2.0 * j as f32 / segs as f32, 1.0 - i as f32 / rings as f32]));
         }
     }
     let mut idx = Vec::new();
@@ -76,10 +76,10 @@ fn sphere() -> (Vec<Vertex>, Vec<u32>) {
 fn plane() -> (Vec<Vertex>, Vec<u32>) {
     let n = [0.0, 0.0, 1.0];
     let v = vec![
-        vertex([-1.0, 1.0, 0.0], n, [0.0, 0.0]),
-        vertex([1.0, 1.0, 0.0], n, [1.0, 0.0]),
-        vertex([-1.0, -1.0, 0.0], n, [0.0, 1.0]),
-        vertex([1.0, -1.0, 0.0], n, [1.0, 1.0]),
+        vertex([-1.0, 1.0, 0.0], n, [0.0, 1.0]),
+        vertex([1.0, 1.0, 0.0], n, [1.0, 1.0]),
+        vertex([-1.0, -1.0, 0.0], n, [0.0, 0.0]),
+        vertex([1.0, -1.0, 0.0], n, [1.0, 0.0]),
     ];
     (v, vec![0, 2, 1, 1, 2, 3])
 }

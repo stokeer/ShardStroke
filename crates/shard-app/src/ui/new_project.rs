@@ -11,6 +11,9 @@ pub struct NewProjectState {
     pub open: bool,
     pub mesh: Option<std::path::PathBuf>,
     pub set_names: Vec<String>,
+    /// The mesh reaches past the first UV tile, and whether each tile becomes a texture set.
+    pub has_tiles: bool,
+    pub split_tiles: bool,
     pub size: u32,
     pub baked: Vec<std::path::PathBuf>,
     pub error: Option<String>,
@@ -63,8 +66,11 @@ fn squash(s: &str) -> String {
 /// (the longest one that fits); with one texture set the name alone is enough.
 pub fn match_baked(file: &std::path::Path, sets: &[String]) -> Option<(usize, u32)> {
     let stem = squash(file.file_stem()?.to_str()?);
+    // a UV tile number may follow the map's name; the sets carry it after theirs
+    let tile = stem.len().checked_sub(4).filter(|k| stem.is_char_boundary(*k) && stem[*k..].starts_with('1') && stem[*k..].bytes().all(|b| b.is_ascii_digit())).unwrap_or(stem.len());
+    let (stem, tile) = stem.split_at(tile);
     let (kw, usage) = SUFFIXES.iter().find(|(k, _)| stem.ends_with(k))?;
-    let head = &stem[..stem.len() - kw.len()];
+    let head = format!("{}{tile}", &stem[..stem.len() - kw.len()]);
     let set = sets
         .iter()
         .enumerate()
@@ -78,15 +84,20 @@ pub fn match_baked(file: &std::path::Path, sets: &[String]) -> Option<(usize, u3
 
 impl AppState {
     pub fn open_new_project(&mut self) {
-        self.new_project = NewProjectState { open: true, size: crate::scene::TEX_SIZE, ..Default::default() };
+        self.new_project = NewProjectState { open: true, size: crate::scene::TEX_SIZE, split_tiles: true, ..Default::default() };
     }
 
     fn pick_new_project_mesh(&mut self) {
         let Some(p) = rfd::FileDialog::new().add_filter("Mesh", &shard_engine::mesh_import::EXTENSIONS).pick_file() else { return };
+        self.read_new_project_mesh(p);
+    }
+
+    fn read_new_project_mesh(&mut self, p: std::path::PathBuf) {
         self.new_project.error = None;
         match shard_engine::mesh_import::load_mesh(&p) {
             Ok(m) => {
-                self.new_project.set_names = m.set_names.clone();
+                self.new_project.has_tiles = m.has_uv_tiles();
+                self.new_project.set_names = if self.new_project.split_tiles { m.split_uv_tiles().set_names } else { m.set_names };
                 self.new_project.mesh = Some(p);
             }
             Err(e) => self.new_project.error = Some(e),
@@ -96,6 +107,7 @@ impl AppState {
     pub(crate) fn create_new_project(&mut self) -> Result<(), String> {
         let np = std::mem::take(&mut self.new_project);
         let mesh = np.mesh.clone().ok_or("no mesh selected")?;
+        self.scene.split_uv_tiles = np.split_tiles;
         if let Err(e) = self.scene.load_mesh(&mesh) {
             self.new_project = NewProjectState { error: Some(e.clone()), ..np };
             return Err(e);
@@ -134,7 +146,7 @@ impl AppState {
             .corner_radius(0)
             .inner_margin(egui::Margin::same(22))
             .shadow(egui::epaint::Shadow { offset: [0, 14], blur: 44, spread: 0, color: Color32::from_black_alpha(170) });
-        let (mut pick, mut add, mut create, mut close) = (false, false, false, false);
+        let (mut retile, mut pick, mut add, mut create, mut close) = (false, false, false, false, false);
         let modal = egui::Modal::new(egui::Id::new("new_project"))
             .area(egui::Modal::default_area(egui::Id::new("new_project")).fade_in(false))
             .frame(frame)
@@ -167,6 +179,9 @@ impl AppState {
                 });
                 if !np.set_names.is_empty() {
                     ui.label(RichText::new(format!("Texture sets: {}", np.set_names.join(", "))).size(9.0).color(theme::TEXT_DIM));
+                }
+                if np.has_tiles && w::checkbox(ui, &mut np.split_tiles, "Convert UV tiles into individual texture sets").on_hover_text("Off: the tiles are painted over each other").changed() {
+                    retile = true;
                 }
                 ui.add_space(6.0);
                 let items: Vec<String> = SIZES.iter().map(|s| format!("{s} x {s}")).collect();
@@ -233,6 +248,11 @@ impl AppState {
         if pick {
             self.pick_new_project_mesh();
         }
+        if retile {
+            if let Some(p) = self.new_project.mesh.clone() {
+                self.read_new_project_mesh(p);
+            }
+        }
         if add {
             if let Some(files) = rfd::FileDialog::new().add_filter("Image", &IMAGE_EXTENSIONS).pick_files() {
                 for f in files {
@@ -264,6 +284,9 @@ mod tests {
         assert_eq!(m("Hull_bent_normals.png"), Some((0, 8)));
         assert_eq!(m("Turret_curvature.png"), None);
         assert_eq!(m("Hull_albedo.png"), None);
+        let tiles = ["Body.1001".to_string(), "Body.1002".to_string()];
+        assert_eq!(match_baked(std::path::Path::new("Body_normal.1002.png"), &tiles), Some((1, 6)));
+        assert_eq!(match_baked(std::path::Path::new("Body_1001_ao.png"), &tiles), Some((0, 1)));
         assert_eq!(match_baked(std::path::Path::new("Any_AO.png"), &["Body".to_string()]), Some((0, 1)));
     }
 

@@ -1,7 +1,7 @@
 //! Bake the mesh maps of a project's texture sets from their low-poly meshes and compare them with the maps baked
 //! into the project.
 //!
-//! shard-bake PROJECT [--res 512] [--set NAME] [--with SET,SET] [--aa 1|2|4|8] [--high FILE]   (--with: sets baked in the same session, occluders)
+//! shard-bake PROJECT [--res 512] [--set NAME] [--with SET,SET] [--aa 1|2|4|8] [--high FILE,FILE] [--shapes] [--auto-cage] [--cache DIR]   (--with: sets baked in the same session, occluders)
 
 use shard_compose::{Image, MeshMap};
 use shard_engine::bake::{bake_set, project_settings, Map};
@@ -86,13 +86,13 @@ fn main() {
     let high = if std::env::var_os("SHARD_BAKE_NO_HIGH").is_some() {
         None
     } else {
-        flag("--high").map(std::path::PathBuf::from).or_else(|| shard_engine::bake::project_high_poly(std::path::Path::new(path)).filter(|p| p.exists()))
+        flag("--high").map(|v| v.split(',').map(std::path::PathBuf::from).collect::<Vec<_>>()).or_else(|| shard_engine::bake::project_high_poly(std::path::Path::new(path)).filter(|p| p.exists()).map(|p| vec![p]))
     };
     let high = high.and_then(|h| {
         let t = std::time::Instant::now();
-        match shard_engine::bake::load_high_poly(&h, &proj.mesh) {
+        match shard_engine::bake::load_high_poly(&h, &proj.mesh, flag("--cache").as_deref().map(std::path::Path::new)) {
             Ok(s) => {
-                println!("high poly {} ({} triangles) loaded in {:.1}s", h.display(), s.mesh.indices.len() / 3, t.elapsed().as_secs_f64());
+                println!("high poly {h:?} ({} triangles) loaded in {:.1}s", s.mesh.indices.len() / 3, t.elapsed().as_secs_f64());
                 if std::env::var_os("SHARD_BAKE_URLS").is_some() {
                     let mut names: Vec<&str> = s.mesh.submeshes.iter().map(|m| m.name.as_str()).collect();
                     names.dedup();
@@ -102,7 +102,7 @@ fn main() {
                 Some(s)
             }
             Err(e) => {
-                println!("high poly {}: {e}", h.display());
+                println!("high poly {h:?}: {e}");
                 None
             }
         }
@@ -158,7 +158,8 @@ fn main() {
         } else {
             Vec::new()
         };
-        let settings = if std::env::var_os("SHARD_BAKE_DEFAULTS").is_some() || std::env::var_os("SHARD_BAKE_SHARED").is_some() {
+        #[allow(unused_mut)]
+        let mut settings = if std::env::var_os("SHARD_BAKE_DEFAULTS").is_some() || std::env::var_os("SHARD_BAKE_SHARED").is_some() {
             settings.clone()
         } else {
             shard_engine::bake::project_settings_for(std::path::Path::new(path), Some(name)).map(|mut st| {
@@ -168,8 +169,25 @@ fn main() {
                 st
             })
         };
+        let auto = args.iter().any(|a| a == "--auto-cage");
+        if auto || args.iter().any(|a| a == "--shapes") {
+            let t = std::time::Instant::now();
+            let st = settings.get_or_insert_with(Default::default);
+            let sets: Vec<usize> = std::iter::once(set).chain(with.iter().copied()).collect();
+            match shard_engine::bake::Session::new(&proj.mesh, &sets, None).and_then(|s| s.shapes(set, st, high.as_ref(), Default::default())) {
+                Ok(s) => {
+                    let found = s.auto_distances();
+                    println!("shapes in {:.2}s: {} cage edges, {} hard edges without a seam, {} pairs ({} unpaired)", t.elapsed().as_secs_f64(), s.shell.edges.len(), s.shell.missing_seams.len(), s.pairs.len(), s.pairs.iter().filter(|p| p.unpaired()).count());
+                    println!("cage {:.4} / {:.4}: misses {:?}; auto {found:?}: misses {:?}", st.cage.max_frontal, st.cage.max_rear, s.missed(st.cage.max_frontal, st.cage.max_rear), found.and_then(|(f, r)| s.missed(f, r)));
+                    if let (true, Some((f, r))) = (auto, found) {
+                        (st.cage.max_frontal, st.cage.max_rear) = (f, r);
+                    }
+                }
+                Err(e) => println!("shapes: {e}"),
+            }
+        }
         let t = std::time::Instant::now();
-        let baked = match bake_set(&proj.mesh, set, &with, res, &pairs.iter().map(|p| p.0).collect::<Vec<_>>(), settings.as_ref(), high.as_ref(), skew.as_ref().map(|m| (m, settings.as_ref().map(|s| s.skew).unwrap_or_default())), &shard_engine::bake::BakeProgress::new()) {
+        let baked = match bake_set(&proj.mesh, set, &with, res, &pairs.iter().map(|p| p.0).collect::<Vec<_>>(), settings.as_ref(), high.as_ref(), shard_engine::bake::Paint { skew: skew.as_ref().map(|m| (m, settings.as_ref().map(|s| s.skew).unwrap_or_default())), cage: None }, &shard_engine::bake::BakeProgress::new()) {
             Ok(b) => b,
             Err(e) => {
                 eprintln!("{name}: {e}");

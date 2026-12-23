@@ -148,6 +148,9 @@ pub struct Renderer {
     pub loading_fill: [f32; 3],
     pub loading_outline: [f32; 3],
     outline: Option<crate::outline::Outline>,
+    shapes: Option<crate::bake_shapes::BakeShapes>,
+    /// Shade every set with one grey material (its mesh maps stay): BAKE mode's Neutral material.
+    pub neutral: bool,
     /// Shade with the geometric face normal (the normal map was baked against it).
     pub face_normals: bool,
     bgl: wgpu::BindGroupLayout,
@@ -308,15 +311,20 @@ struct BgOut {
 
 @fragment fn fs(i: VOut) -> @location(0) vec4<f32> {
   let tuv = vec2<f32>(i.uv.x, 1.0 - i.uv.y);
-  let base = textureSample(tex, samp, tuv).rgb;
+  var base = textureSample(tex, samp, tuv).rgb;
   if (u.params.z > 0.5) {
     return vec4<f32>(base, 1.0);
   }
   let a = textureSample(aux, samp, tuv);
   // the shader's `ao_intensity` setting of the project (Painter: occlusion = mix(1, baked AO, intensity))
   let ao = mix(1.0, a.r, clamp(u.light.w, 0.0, 1.0));
-  let roughness = clamp(a.g, 0.05, 1.0);
-  let metallic = a.b;
+  var roughness = clamp(a.g, 0.05, 1.0);
+  var metallic = a.b;
+  if (u.params2.z > 0.5) {
+    base = vec3<f32>(0.5);
+    roughness = 0.3;
+    metallic = 0.0;
+  }
   let v = normalize(u.eye.xyz - i.wp);
   // Back faces are culled and winding follows the authored normals, so the normal is used as is.
   var ng = normalize(i.n);
@@ -335,9 +343,11 @@ struct BgOut {
   let dp1perp = cross(ng, dp1);
   let tt = dp2perp * duv1.x + dp1perp * duv2.x;
   let bb = dp2perp * duv1.y + dp1perp * duv2.y;
-  let invmax = inverseSqrt(max(max(dot(tt, tt), dot(bb, bb)), 1e-20));
+  // screen y runs down, so the derivative frame comes out mirrored: its determinant's sign puts it along +U and +V
+  let side = select(-1.0, 1.0, dot(dp1, dp2perp) >= 0.0);
+  let invmax = side * inverseSqrt(max(max(dot(tt, tt), dot(bb, bb)), 1e-20));
   let nt = textureSample(nrm, samp, tuv).rgb * 2.0 - 1.0;
-  var n = normalize(tt * invmax * nt.x + bb * invmax * nt.y * u.params2.x + ng * max(nt.z, 0.05));
+  var n = normalize(tt * invmax * nt.x - bb * invmax * nt.y * u.params2.x + ng * max(nt.z, 0.05));
   if (dot(i.t, i.t) > 0.25 && u.params2.y < 0.5) {
     // the frame Painter stored (interpolated per vertex, like the one the normal map was baked in)
     // measured against the face normals of flat faces (SHARD_NORMAL_PROBE): with Painter's stored bitangent
@@ -1164,6 +1174,8 @@ impl Renderer {
             loading_fill: [0.03, 0.03, 0.03],
             loading_outline: [0.3, 0.3, 0.3],
             outline: None,
+            shapes: None,
+            neutral: false,
             face_normals: false,
             bgl,
             sampler,
@@ -1368,6 +1380,11 @@ impl Renderer {
     }
 
     /// Show per-set images unlit (`Some`, one `(w, h, rgba)` per set) or the shaded material (`None`).
+    /// The picture the 3D view shows on a texture set.
+    pub fn shown_texture(&self, set: usize) -> Option<&wgpu::Texture> {
+        self.view.as_ref().unwrap_or(&self.sets).get(set).map(|s| &s.texture)
+    }
+
     pub fn set_view(&mut self, images: Option<&[(u32, u32, Vec<u8>)]>) {
         self.view = images.map(|imgs| {
             imgs.iter()
@@ -1379,6 +1396,17 @@ impl Renderer {
                 })
                 .collect()
         });
+    }
+
+    /// The bake shapes drawn over the scene (None: nothing).
+    pub fn set_bake_shapes(&mut self, s: Option<crate::bake_shapes::Shapes>) {
+        let Some(s) = s else {
+            self.shapes = None;
+            return;
+        };
+        let mut b = self.shapes.take().unwrap_or_else(|| crate::bake_shapes::BakeShapes::new(&self.device, self.format, &self.uniform_buf));
+        b.set(&self.device, &self.queue, s);
+        self.shapes = Some(b);
     }
 
     /// (Re)create one GPU texture per texture set and upload their full contents.
@@ -1700,7 +1728,7 @@ impl Renderer {
                 light: [0.45, 0.8, 0.55, self.ao_intensity],
                 sh: self.sh,
                 params: [self.exposure, self.env_max_lod, if self.view.is_some() { 1.0 } else { 0.0 }, self.env_yaw],
-                // the baked normal map is read with +Y up (verified by the user); SHARD_NORMAL_DIRECTX flips it
+                // normal maps are green down (DirectX), as the projects store them; SHARD_NORMAL_DIRECTX flips the reading
                 params2: [
                     if std::env::var_os("SHARD_NORMAL_DIRECTX").is_some() { -1.0 } else { 1.0 },
                     if self.face_normals && std::env::var_os("SHARD_VERTEX_NORMALS").is_none()
@@ -1710,7 +1738,7 @@ impl Renderer {
                     } else {
                         0.0
                     },
-                    0.0,
+                    self.neutral as u8 as f32,
                     0.0,
                 ],
                 params3: [f32::from_bits(self.loading_mask), self.started.elapsed().as_secs_f32() % 1000.0, self.emissive_intensity, 0.0],
@@ -1896,6 +1924,11 @@ impl Renderer {
             let c = self.loading_outline;
             ol.draw(&self.device, &self.queue, &mut enc, target, size, viewport, &self.vbuf, &self.ibuf, &draws, self.loading_mask, [c[0], c[1], c[2], 1.0], 2.0);
             self.outline = Some(ol);
+        }
+        if let Some(mut s) = self.shapes.take() {
+            let draws: Vec<(u32, u32)> = self.ranges.iter().enumerate().filter(|(i, r)| r.1 > 0 && self.isolate.is_none_or(|o| o == *i) && (*i >= 32 || (self.hidden >> *i) & 1 == 0)).map(|(_, r)| *r).collect();
+            s.draw(&self.device, &mut enc, target, size, clip, &self.vbuf, &self.ibuf, &draws);
+            self.shapes = Some(s);
         }
         if let (true, Some(t)) = (timing, &self.timer) {
             enc.resolve_query_set(&t.set, 0..2, &t.resolve, 0);

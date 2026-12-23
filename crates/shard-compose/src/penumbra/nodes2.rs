@@ -363,7 +363,7 @@ fn compute(id: &str, p: &dyn Fn(&str) -> f32, pl: &dyn Fn(&str) -> Vec<f32>, sid
                 .into_par_iter()
                 .map(|i| {
                     let (x, y) = (i % w, i / w);
-                    let div = (at((x + 1) % w, y, 0) - at((x + w - 1) % w, y, 0)) * 0.5 - (at(x, (y + 1) % h, 1) - at(x, (y + h - 1) % h, 1)) * 0.5;
+                    let div = (at((x + 1) % w, y, 0) - at((x + w - 1) % w, y, 0)) * 0.5 + (at(x, (y + 1) % h, 1) - at(x, (y + h - 1) % h, 1)) * 0.5;
                     (0.5 + div * k).clamp(0.0, 1.0)
                 })
                 .collect();

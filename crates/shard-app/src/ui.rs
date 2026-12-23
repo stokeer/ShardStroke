@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use egui::{pos2, vec2, Align, Align2, Color32, FontId, Layout, Rect, RichText, Sense, Stroke, UiBuilder};
 use shard_model::{
     BlendMode, ChannelBlend, ChannelSet, DocKind, Document, Effect, EffectKind, Fill, Layer, LayerKind,
-    Projection, Source, UvTransform,
+    Projection, Projector, Source, UvTransform,
 };
 
 use crate::dock::{self, Pane};
@@ -19,9 +19,10 @@ use crate::widgets as w;
 mod quick;
 mod graph;
 mod start;
-mod bake;
+pub mod bake;
 mod new_project;
 mod setup;
+pub mod uv;
 
 /// A mask open for painting.
 /// A stroke being painted on a paint layer: recorded like a mask stroke and stored in the layer at mouse up.
@@ -40,7 +41,7 @@ fn is_paint_layer(l: &Layer) -> bool {
 }
 
 /// The recorded keys of a stroke as stored in the document: view positions (0..1) and the camera.
-fn recorded_stroke(keys: &[(f32, f32, f32, f32, f32)], camera: (glam::Vec3, glam::Vec3), aspect_est: f32) -> shard_model::Stroke {
+fn recorded_stroke(keys: &[(f32, f32, f32, f32, f32)], camera: (glam::Vec3, glam::Vec3), aspect_est: f32, symmetry: bool) -> shard_model::Stroke {
     let (eye, target) = camera;
     let v = glam::Mat4::look_at_rh(eye, target, glam::Vec3::Y);
     let p = glam::Mat4::perspective_rh(45f32.to_radians(), 1.0, 0.05, 100.0);
@@ -55,9 +56,17 @@ fn recorded_stroke(keys: &[(f32, f32, f32, f32, f32)], camera: (glam::Vec3, glam
         view_type: 1,
         lazy_distance: 0.0,
         pressure: if keys.iter().all(|k| k.4 >= 1.0) { Vec::new() } else { keys.iter().map(|k| k.4).collect() },
-        duplicate_count: 0,
-        duplicate_matrix: None,
+        duplicate_count: symmetry as u32,
+        duplicate_matrix: symmetry.then(|| glam::Mat4::from_scale(glam::Vec3::new(-1.0, 1.0, 1.0)).to_cols_array()),
     }
+}
+
+/// A stroke painted in the 2D view: its keys are texture positions (v up) and there is no camera.
+fn flat_stroke(keys: &[(f32, f32, f32, f32, f32)]) -> shard_model::Stroke {
+    let mut s = recorded_stroke(keys, (glam::Vec3::Z, glam::Vec3::ZERO), 0.0, false);
+    s.keys = keys.iter().map(|(u, v, _, t, _)| shard_model::StrokeKey { pos: [*u, 1.0 - v], time: *t, kind: 0 }).collect();
+    (s.view, s.projection, s.view_type) = ([0.0; 16], [0.0; 16], 0);
+    s
 }
 
 /// The stamp settings of a recorded stroke.
@@ -372,6 +381,8 @@ fn quantise_view(img: &shard_compose::Image, srgb: bool) -> (u32, u32, u8, Vec<u
 /// One undoable change; applying an entry returns the entry that reverts it.
 pub enum UndoEntry {
     Paint { set: usize, tiles: Vec<crate::paint::TileSnap> },
+    /// A map of `set` painted in BAKE mode.
+    BakePaint { kind: bake::BakePaint, set: usize, tiles: Vec<crate::paint::TileSnap> },
     /// Layer stack of `set` as it was before the change named `label`.
     Layers { set: usize, layers: Vec<Layer>, session: usize, label: String },
 }
@@ -379,7 +390,7 @@ pub enum UndoEntry {
 impl UndoEntry {
     fn bytes(&self) -> usize {
         match self {
-            UndoEntry::Paint { tiles, .. } => tiles.iter().map(|t| t.data.len()).sum(),
+            UndoEntry::Paint { tiles, .. } | UndoEntry::BakePaint { tiles, .. } => tiles.iter().map(|t| t.data.len()).sum(),
             // strokes and polygon-fill hits are shared with the live stack: only the nodes are new
             UndoEntry::Layers { layers, .. } => shard_model::edit::count_layers(layers) * 2048,
         }
@@ -389,6 +400,8 @@ impl UndoEntry {
     pub fn label(&self) -> &str {
         match self {
             UndoEntry::Paint { .. } => "Paint stroke",
+            UndoEntry::BakePaint { kind: bake::BakePaint::Skew, .. } => "Skew correction",
+            UndoEntry::BakePaint { kind: bake::BakePaint::Cage, .. } => "Cage amount",
             UndoEntry::Layers { label, .. } => label,
         }
     }
@@ -527,6 +540,10 @@ pub struct AppState {
     mask_open_ui: Option<Vec<usize>>,
     /// Stroke in progress on a paint layer.
     layer_stroke: Option<LayerStroke>,
+    /// Lazy mouse: where the brush is (NDC) while the pointer runs ahead of it.
+    lazy_pos: Option<glam::Vec2>,
+    /// Surface point where the last stroke ended: Shift + click draws a straight line from it.
+    last_stroke_end: Option<glam::Vec3>,
     /// Sets whose live stroke preview waits for the composition that includes the stroke: `refine_gen` at commit.
     overlay_clear: std::collections::HashMap<usize, u64>,
     /// Masks evaluated by the last background composition of a set: `(set, layer path) -> (res, values)`.
@@ -541,6 +558,10 @@ pub struct AppState {
     running_res: u32,
     /// Sets with a base composition running (at most one job per set; `SHARD_JOBS` jobs at a time).
     running_sets: Vec<usize>,
+    mesh_extent: Option<(usize, glam::Vec3, f32)>,
+    pub uv: uv::UvView,
+    /// Both views together (the viewport's own controls float over it).
+    views: Rect,
     /// Outline of the brush alpha (segments in the unit stamp, -1..1, y up) and the alpha it was traced from.
     brush_outline: Option<(Option<&'static str>, [f32; 3], Vec<[(f32, f32); 2]>)>,
     /// Approximated constructs last reported for the active stack: an edit reports them again only when they change.
@@ -933,6 +954,10 @@ pub enum RenderCmd {
     FaceNormals(bool),
     /// Emissive colour map `(set, w, h, rgba)` (sRGB); 1x1 black = none.
     SetEmissive(usize, u32, u32, Vec<u8>),
+    /// Shade everything with one grey material.
+    Neutral(bool),
+    /// Baking visualization over the scene.
+    BakeShapes(Option<crate::bake_shapes::Shapes>),
 }
 
 fn image_rgba8(img: &shard_compose::Image) -> Vec<u8> {
@@ -1005,6 +1030,9 @@ impl AppState {
             refine_pending: 0,
             running_res: 0,
             running_sets: Vec::new(),
+            mesh_extent: None,
+            uv: uv::UvView::default(),
+            views: Rect::NOTHING,
             brush_outline: None,
             unsupported_noted: None,
             running_res_quick: 0,
@@ -1018,6 +1046,8 @@ impl AppState {
             mask_preview: None,
             mask_open_ui: None,
             layer_stroke: None,
+            lazy_pos: None,
+            last_stroke_end: None,
             overlay_clear: std::collections::HashMap::new(),
             mask_cache: std::collections::HashMap::new(),
             mask_edit: None,
@@ -1166,7 +1196,7 @@ impl AppState {
         self.project_path = None;
         self.bitmaps = Some(crate::bitmaps::ProjectBitmaps::detached(1024));
         self.bake_urls.clear();
-        self.bake.assigned.clear();
+        self.bake.forget();
         self.stacks.clear();
         self.sync_stacks();
     }
@@ -1225,7 +1255,9 @@ impl AppState {
             "brush": { "radius": b.radius, "hardness": b.hardness, "flow": b.flow, "opacity": b.opacity, "spacing": b.spacing, "color": b.color },
             "active_set": self.selected_set,
             "baked_maps": self.baked_json(path),
-            "skew_maps": self.skew_json(path),
+            "skew_maps": self.bake_paint_json(path),
+            "bake_settings": self.bake_settings_json(path),
+            "uv_tiles_split": self.scene.split_uv_tiles,
         });
         let pf = persist::ProjectFile {
             manifest: persist::Manifest {
@@ -1502,6 +1534,7 @@ impl AppState {
                 if base.kind == "spp" {
                     self.open_document(&bp);
                 } else {
+                    self.scene.split_uv_tiles = pf.view["uv_tiles_split"].as_bool().unwrap_or(false);
                     match self.scene.load_mesh(&bp) {
                         Ok(()) => self.mesh_imported(),
                         Err(e) => self.status = format!("Open failed: {e}"),
@@ -1534,7 +1567,8 @@ impl AppState {
         }
         self.graph.restore(pf.graphs.clone());
         self.restore_baked(path, &pf.view["baked_maps"]);
-        self.restore_skew(path, &pf.view["skew_maps"]);
+        self.restore_bake_settings(path, &pf.view["bake_settings"]);
+        self.restore_bake_paint(path, &pf.view["skew_maps"]);
         let f = |v: &serde_json::Value| v.as_f64().map(|x| x as f32);
         let cam = &pf.view["camera"];
         if let (Some(y), Some(p), Some(d)) = (f(&cam["yaw"]), f(&cam["pitch"]), f(&cam["dist"])) {
@@ -1620,7 +1654,7 @@ impl AppState {
             for st in &stacks {
                 self.bake_urls.extend(shard_engine::compose::assignment_records(&st.name, &st.mesh_maps));
             }
-            self.bake.assigned.clear();
+            self.bake.forget();
             self.normal_sent.clear();
             self.stack_normal.clear();
             self.ao_padded.clear();
@@ -2281,7 +2315,8 @@ impl AppState {
     /// Mouse down in the viewport (paint target = the open mask, else the texture set).
     pub fn paint_begin(&mut self, aspect: f32, vp: (f32, f32), ndc: glam::Vec2) -> Option<glam::Vec2> {
         if self.baking {
-            return self.skew_stroke(aspect, vp, ndc, None);
+            self.begin_bake_stroke();
+            return self.bake_stroke(aspect, vp, ndc, None);
         }
         if !self.can_paint() {
             self.status = "Select a paint layer or open a mask to paint".into();
@@ -2291,6 +2326,11 @@ impl AppState {
         let (cam, brush) = (&self.scene.cam, &self.scene.brush);
         let (o, d) = cam.ray(aspect, ndc);
         let diameter = match self.scene.hit(o, d) {
+            _ if self.scene.flat.is_some() => {
+                let f = self.scene.flat.unwrap();
+                // the replay lays 2D marks at 0.7 of the stored size
+                2.0 * brush.radius / ((f.max.x - f.min.x) * 0.5 * vp.0).max(1.0) / 0.7
+            }
             Some(h) => {
                 let dist = (h.point - cam.eye()).length();
                 let world_per_px = 2.0 * (45f32.to_radians() * 0.5).tan() * dist / vp.1.max(1.0);
@@ -2322,6 +2362,52 @@ impl AppState {
         self.paint_move(aspect, vp, ndc, None)
     }
 
+    /// L: mirror symmetry on / off.
+    pub fn toggle_symmetry(&mut self) {
+        self.scene.symmetry = !self.scene.symmetry;
+        self.status = if self.scene.symmetry { "Symmetry: mirror X" } else { "Symmetry off" }.into();
+    }
+
+    /// D: lazy mouse on / off.
+    pub fn toggle_lazy(&mut self) {
+        self.scene.lazy = !self.scene.lazy;
+        self.status = if self.scene.lazy { format!("Lazy mouse: {:.0} px", self.scene.lazy_distance) } else { "Lazy mouse off".into() };
+    }
+
+    /// Shift + click: a straight stroke from where the last stroke ended (wherever the camera is now) to `to`;
+    /// with `snap` (Ctrl + Shift) its angle on the screen goes by steps of 15 degrees. False when there is no
+    /// last stroke or nothing can be painted (the click then starts an ordinary stroke).
+    pub fn paint_line(&mut self, aspect: f32, vp: (f32, f32), to: glam::Vec2, snap: bool) -> bool {
+        if !self.can_paint() {
+            return false;
+        }
+        let from = match self.scene.flat {
+            Some(f) => self.scene.last_flat.map(|uv| f.ndc(uv)),
+            None => self.last_stroke_end.and_then(|end| {
+                let c = self.scene.cam.view_proj(aspect) * end.extend(1.0);
+                (c.w > 1e-6).then(|| glam::Vec2::new(c.x, c.y) / c.w)
+            }),
+        };
+        let Some(from) = from else { return false };
+        let mut to = to;
+        if snap {
+            let d = glam::Vec2::new((to.x - from.x) * aspect, to.y - from.y);
+            let step = 15f32.to_radians();
+            let a = (d.y.atan2(d.x) / step).round() * step;
+            to = from + glam::Vec2::new(a.cos() / aspect, a.sin()) * d.length();
+        }
+        let lazy = std::mem::replace(&mut self.scene.lazy, false);
+        let mut prev = self.paint_begin(aspect, vp, from);
+        let n = (((to - from) * glam::Vec2::new(vp.0, vp.1) * 0.5).length() / 4.0).ceil().clamp(1.0, 512.0) as u32;
+        for i in 1..=n {
+            let q = from + (to - from) * (i as f32 / n as f32);
+            prev = self.paint_move(aspect, vp, q, prev.or(Some(q)));
+        }
+        self.end_stroke();
+        self.scene.lazy = lazy;
+        true
+    }
+
     /// Mouse move while painting.
     pub fn paint_move(
         &mut self,
@@ -2331,12 +2417,27 @@ impl AppState {
         prev: Option<glam::Vec2>,
     ) -> Option<glam::Vec2> {
         if self.baking {
-            return self.skew_stroke(aspect, vp, ndc, prev);
+            return self.bake_stroke(aspect, vp, ndc, prev);
         }
+        let ndc = if !self.scene.lazy || prev.is_none() {
+            self.lazy_pos = Some(ndc);
+            ndc
+        } else {
+            let px = glam::Vec2::new(vp.0 * 0.5, vp.1 * 0.5);
+            let at = self.lazy_pos.unwrap_or(ndc);
+            let d = (ndc - at) * px;
+            let len = d.length();
+            if len <= self.scene.lazy_distance {
+                return prev;
+            }
+            let moved = at + d * (1.0 - self.scene.lazy_distance / len) / px;
+            self.lazy_pos = Some(moved);
+            moved
+        };
         let Some(me) = self.mask_edit.as_mut() else {
             let Some(ls) = self.layer_stroke.as_mut() else { return None };
-            let c = self.scene.cam.center;
-            ls.keys.push((ndc.x - c.x, ndc.y - c.y, aspect, ls.started.elapsed().as_secs_f32(), self.scene.pressure));
+            let at = self.scene.flat.map_or(ndc - self.scene.cam.center, |f| f.uv(ndc));
+            ls.keys.push((at.x, at.y, aspect, ls.started.elapsed().as_secs_f32(), self.scene.pressure));
             return self.scene.paint_stroke(aspect, vp, ndc, prev);
         };
         let set = me.set;
@@ -2346,8 +2447,8 @@ impl AppState {
             let r = self.scene.paint_stroke(aspect, vp, ndc, prev);
             std::mem::swap(&mut self.scene.texs[set], &mut me.tex);
             // recorded against a plain projection: remove the shift that centres the scene in the free area
-            let c = self.scene.cam.center;
-            me.keys.push((ndc.x - c.x, ndc.y - c.y, aspect, me.started.elapsed().as_secs_f32(), self.scene.pressure));
+            let at = self.scene.flat.map_or(ndc - self.scene.cam.center, |f| f.uv(ndc));
+            me.keys.push((at.x, at.y, aspect, me.started.elapsed().as_secs_f32(), self.scene.pressure));
             me.dirty = true;
             let upload = me.last_upload.elapsed().as_millis() > 40;
             if upload {
@@ -2366,7 +2467,7 @@ impl AppState {
         if ls.keys.is_empty() {
             return;
         }
-        let stroke = recorded_stroke(&ls.keys, ls.camera, self.stroke_aspect);
+        let stroke = if self.scene.flat.is_some() { flat_stroke(&ls.keys) } else { recorded_stroke(&ls.keys, ls.camera, self.stroke_aspect, self.scene.symmetry) };
         let brush = self.scene.brush;
         let mbrush = recorded_brush(ls.diameter, &brush);
         let eraser = self.scene.tool == Tool::Eraser;
@@ -2420,7 +2521,7 @@ impl AppState {
         if me.keys.is_empty() {
             return;
         }
-        let stroke = recorded_stroke(&me.keys, me.camera, aspect_est);
+        let stroke = if self.scene.flat.is_some() { flat_stroke(&me.keys) } else { recorded_stroke(&me.keys, me.camera, aspect_est, self.scene.symmetry) };
         let value = (0.299 * brush.color[0] + 0.587 * brush.color[1] + 0.114 * brush.color[2]).clamp(0.0, 1.0);
         let action = PaintAction {
             brush: recorded_brush(me.diameter, &brush),
@@ -2702,6 +2803,9 @@ impl AppState {
             return true;
         }
         let set = self.active();
+        if self.stacks.get(set).is_none_or(|s| s.layers.is_empty()) {
+            return true;
+        }
         let gen = self.refine_gen.get(set).copied().unwrap_or(0);
         let exact_possible = shard_engine::oracle::installed_path().is_some() && !self.config.substance_engine_off;
         matches!(self.thumb_done, Some((s, g, b, e)) if (s, g, b) == (set, gen, self.active_channel) && (e || !exact_possible))
@@ -2712,6 +2816,7 @@ impl AppState {
     /// File > Import mesh (and the start screen's 3D texturing card): pick an OBJ and load it.
     fn import_mesh_dialog(&mut self) {
         if let Some(p) = rfd::FileDialog::new().add_filter("Mesh", &shard_engine::mesh_import::EXTENSIONS).pick_file() {
+            self.scene.split_uv_tiles = true;
             self.status = match self.scene.load_mesh(&p) {
                 Ok(()) => {
                     self.mesh_imported();
@@ -2731,7 +2836,7 @@ impl AppState {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let picked = rfd::FileDialog::new()
-                .add_filter("Painter and ShardStroke projects", &["shard", "pigma", "spp", "spsm", "spmsk", "sppr", "spt"])
+                .add_filter("Projects", &["shard", "pigma", "spp", "spsm", "spmsk", "sppr", "spt"])
                 .pick_file();
             let _ = tx.send(picked);
             crate::wake();
@@ -2804,7 +2909,7 @@ impl AppState {
                 self.refine_done.resize(l.set + 1, false);
             }
             self.refine_done[l.set] = true;
-            self.status = format!("Showing Painter's saved textures ({} set(s)); edits recompose", self.cache_shown.len());
+            self.status = format!("Showing the project's saved textures ({} set(s)); edits recompose", self.cache_shown.len());
         }
     }
 
@@ -3143,7 +3248,7 @@ impl AppState {
             return Err(format!("no '{prefix}<set>_BaseColor.png' found"));
         }
         self.painter_override = Some(prefix.to_string());
-        self.status = format!("Showing Painter's exported textures ({done} set(s))");
+        self.status = format!("Showing the exported textures ({done} set(s))");
         Ok(done)
     }
 
@@ -3184,12 +3289,100 @@ impl AppState {
         st.selected.as_ref().is_some_and(|p| shard_model::edit::layer_at(&st.layers, p).is_some_and(is_paint_layer))
     }
 
+    /// Diagnostics: a cells fill in projection `k` (1 planar decal ... 4 cylindrical), selected.
+    pub fn projection_shot(&mut self, k: i64) {
+        self.add_fill_layer();
+        self.layer_action(LayerAction::AddGenerator("cells"));
+        let (a, mesh) = (self.active(), self.mesh_box());
+        let Some(path) = self.stacks[a].selected.clone() else { return };
+        let Some(l) = shard_model::edit::layer_at_mut(&mut self.stacks[a].layers, &path) else { return };
+        let Some(pos) = l.mask.as_ref().map(|m| m.effects.len() - 1) else { return };
+        if let Some(Effect { kind: EffectKind::Fill(f), .. }) = l.mask.as_mut().and_then(|m| m.effects.last_mut()) {
+            f.projection = Projection::from_value(k);
+            let p = mesh_projector(mesh);
+            f.projector = Some(if k == 1 { Projector { size: [0.4 * mesh.1; 3], wrap: 0, ..p } } else { p });
+        }
+        self.props_sel = Some((path, pos, true));
+        self.mark_recompose();
+    }
+
+    /// Centre and longest half extent of the mesh.
+    fn mesh_box(&mut self) -> (glam::Vec3, f32) {
+        let key = std::sync::Arc::as_ptr(&self.scene.mesh) as usize;
+        match self.mesh_extent {
+            Some((k, c, h)) if k == key => (c, h),
+            _ => {
+                let (mut lo, mut hi) = (glam::Vec3::MAX, glam::Vec3::MIN);
+                for v in &self.scene.mesh.vertices {
+                    let p = glam::Vec3::from(v.pos);
+                    (lo, hi) = (lo.min(p), hi.max(p));
+                }
+                let (c, h) = if lo.x > hi.x { (glam::Vec3::ZERO, 1.0) } else { ((lo + hi) * 0.5, ((hi - lo) * 0.5).max_element().max(1e-4)) };
+                self.mesh_extent = Some((key, c, h));
+                (c, h)
+            }
+        }
+    }
+
+    /// The projector of the fill shown in PROPERTIES: its box, and a handle that drags it across the view.
+    fn projector_gizmo(&mut self, ctx: &egui::Context) {
+        let Some((path, pos, in_mask)) = self.props_sel.clone() else { return };
+        let a = self.active();
+        let Some(Effect { kind: EffectKind::Fill(f), .. }) = props_effect_mut(&mut self.stacks[a].layers, &path, pos, in_mask) else { return };
+        let Some(pr) = f.projector.filter(|_| shard_compose::is_3d(f.projection)) else { return };
+        let screen = ctx.screen_rect();
+        let aspect = screen.width() / screen.height().max(1.0);
+        let vp = self.scene.cam.view_proj(aspect);
+        let project = |p: glam::Vec3| {
+            let c = vp * p.extend(1.0);
+            (c.w > 1e-4).then(|| pos2(screen.min.x + (c.x / c.w * 0.5 + 0.5) * screen.width(), screen.min.y + (0.5 - c.y / c.w * 0.5) * screen.height()))
+        };
+        let r = shard_compose::projector_rotation(pr.euler);
+        let centre = glam::Vec3::from(pr.position);
+        let corner = |k: usize| {
+            let l = [0, 1, 2].map(|i| if k >> i & 1 == 1 { pr.size[i] } else { -pr.size[i] });
+            centre + glam::Vec3::from([0, 1, 2].map(|i| (0..3).map(|j| r[i][j] * l[j]).sum::<f32>()))
+        };
+        let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Background, egui::Id::new("projector_box"))).with_clip_rect(self.central);
+        for k in 0..8usize {
+            for axis in 0..3 {
+                if k >> axis & 1 == 0 {
+                    if let (Some(p), Some(q)) = (project(corner(k)), project(corner(k | 1 << axis))) {
+                        painter.line_segment([p, q], Stroke::new(1.0, theme::accent()));
+                    }
+                }
+            }
+        }
+        let Some(at) = project(centre).filter(|p| self.central.contains(*p)) else { return };
+        let moved = egui::Area::new(egui::Id::new("projector_handle")).order(egui::Order::Middle).fade_in(false).fixed_pos(at - vec2(9.0, 9.0)).show(ctx, |ui| {
+            let (rect, resp) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::drag());
+            let on = resp.hovered() || resp.dragged();
+            ui.painter().circle_filled(rect.center(), if on { 7.0 } else { 5.0 }, theme::accent());
+            ui.painter().circle_stroke(rect.center(), 8.0, Stroke::new(1.0, Color32::from_black_alpha(160)));
+            resp.on_hover_text("Drag to move the projection").drag_delta()
+        });
+        let d = moved.inner;
+        if d != egui::Vec2::ZERO {
+            let cam = &self.scene.cam;
+            let fwd = (cam.target - cam.eye()).normalize_or_zero();
+            let right = fwd.cross(glam::Vec3::Y).normalize_or_zero();
+            let depth = (centre - cam.eye()).dot(fwd).max(1e-4);
+            let per_point = 2.0 * (cam.fov.clamp(5.0, 120.0).to_radians() * 0.5).tan() * depth / screen.height().max(1.0);
+            let to = centre + (right * d.x - right.cross(fwd) * d.y) * per_point;
+            if let Some(Effect { kind: EffectKind::Fill(f), .. }) = props_effect_mut(&mut self.stacks[a].layers, &path, pos, in_mask) {
+                f.projector = Some(Projector { position: to.to_array(), ..pr });
+            }
+            self.mark_recompose();
+            self.mask_reeval = true;
+        }
+    }
+
     /// The brush under the pointer over the viewport: its real size, and with an alpha the outline of the alpha (half
     /// its strength) turned by the brush angle.
     fn brush_cursor(&mut self, ctx: &egui::Context) {
         let ppp = ctx.pixels_per_point();
         let Some(p) = self.pointer_px.map(|q| egui::pos2(q.x / ppp, q.y / ppp)).or_else(|| ctx.input(|i| i.pointer.hover_pos())) else { return };
-        if !self.central.contains(p)
+        if !(self.central.contains(p) || self.flat_at(p, ctx.screen_rect().size()).is_some())
             || ctx.memory(|m| m.any_popup_open())
             || ctx.layer_id_at(p).is_some_and(|l| l.order != egui::Order::Background)
         {
@@ -3359,7 +3552,11 @@ impl AppState {
     /// Mouse up: store the stroke's original tiles in the undo history.
     pub fn end_stroke(&mut self) {
         if self.baking {
+            self.end_bake_stroke();
             return;
+        }
+        if self.layer_stroke.is_some() || self.mask_edit.is_some() {
+            self.last_stroke_end = self.scene.last_hit.or(self.last_stroke_end);
         }
         self.quick_note_brush();
         if self.mask_edit.is_some() {
@@ -3405,6 +3602,7 @@ impl AppState {
                 let prev = self.scene.texs.get_mut(set).map(|t| t.swap_tiles(tiles)).unwrap_or_default();
                 UndoEntry::Paint { set, tiles: prev }
             }
+            UndoEntry::BakePaint { kind, set, tiles } => UndoEntry::BakePaint { kind, set, tiles: self.swap_bake_paint(kind, set, tiles) },
             UndoEntry::Layers { set, layers, session, label } => {
                 trace_view("undo_layers");
                 // keep an open mask view (re-evaluated after the undo) unless its layer is gone
@@ -3752,8 +3950,8 @@ impl AppState {
             let mut toggled = false;
             settings_row(
                 ui,
-                "Substance engine",
-                "Render grunges, generators and filters with the installed Substance 3D Designer renderer (exact). \
+                "External procedural engine",
+                "Render grunges, generators and filters with an installed material authoring tool (exact). \
                  Off: the built-in approximations.",
                 |ui| toggled = w::switch(ui, on, installed.is_some()).clicked(),
             );
@@ -3766,12 +3964,12 @@ impl AppState {
                 self.mask_reeval = true;
                 self.refine_done.iter_mut().for_each(|d| *d = false);
                 self.do_recompose(None);
-                self.status = if on { "Substance engine on" } else { "Substance engine off: native approximations" }.into();
+                self.status = if on { "External engine on" } else { "External engine off: native approximations" }.into();
             }
             settings_divider(ui);
             let where_ = match &installed {
                 Some(p) => p.display().to_string(),
-                None => "Substance 3D Designer was not found: procedurals use the built-in approximations.".into(),
+                None => "No material authoring tool was found: procedurals use the built-in approximations.".into(),
             };
             settings_row(ui, "Renderer", &where_, |_| {});
             settings_divider(ui);
@@ -4186,6 +4384,10 @@ impl AppState {
     fn refresh_view(&mut self) {
         trace_view("refresh_view");
         self.last_view_refresh = std::time::Instant::now();
+        if let Some(images) = self.bake_view_images() {
+            self.render_cmds.push(RenderCmd::SetView(images));
+            return;
+        }
         let images: Option<Vec<(u32, u32, Vec<u8>)>> = match self.view {
             ViewKind::Material => None,
             ViewKind::Bake(b) => Some(
@@ -4470,8 +4672,9 @@ impl AppState {
             self.free_area = bake::bake_3d_area(full_free);
         }
         let screen = ctx.screen_rect();
-        self.central = if self.free_area.is_finite() && self.free_area.width() > 8.0 { self.free_area } else { screen };
-        let c = self.central.center();
+        self.views = if self.free_area.is_finite() && self.free_area.width() > 8.0 { self.free_area } else { screen };
+        self.central = self.split_views(self.views);
+        let c = if self.central.intersects(screen) { self.central.center() } else { self.views.center() };
         self.scene.cam.center = glam::Vec2::new(
             (c.x - screen.center().x) / (screen.width() * 0.5).max(1.0),
             -(c.y - screen.center().y) / (screen.height() * 0.5).max(1.0),
@@ -4481,7 +4684,9 @@ impl AppState {
         } else if self.baking {
             self.bake_viewports(ctx, full_free);
         } else if !self.hide_ui {
+            self.uv_viewport(ctx);
             self.viewport_chrome(ctx);
+            self.projector_gizmo(ctx);
             self.brush_cursor(ctx);
             self.quick_panel(ctx);
         }
@@ -4514,7 +4719,7 @@ impl AppState {
 
     // ------------------------------------------------------------ menu
 
-    /// Top bar: the logo, the menus, the MATERIAL / TEXTURE mode tabs in the middle, the project name with its
+    /// Top bar: the logo, the menus, the MATERIAL / TEXTURE / BAKE mode tabs in the middle, the project name with its
     /// save dot on the right (yellow saving, green saved, red the last save failed).
     fn top_bar(&mut self, ui: &mut egui::Ui) {
         let full = ui.max_rect();
@@ -4531,26 +4736,31 @@ impl AppState {
         }
         // mode tabs, centred on the window
         let tw = 86.0;
-        let tabs = Rect::from_center_size(full.center(), vec2(tw * 2.0, 22.0));
+        let tabs = Rect::from_center_size(full.center(), vec2(tw * 3.0, 22.0));
         p.rect_filled(tabs, 0.0, theme::PANEL);
         p.rect_stroke(tabs, 0.0, Stroke::new(1.0, theme::BORDER_STRONG), egui::StrokeKind::Inside);
-        // the highlight slides between the two modes
-        let at = ui.ctx().animate_value_with_time(ui.id().with("mode_x"), if self.material { 0.0 } else { 1.0 }, theme::anim(0.2));
+        // the highlight slides between the modes
+        let current: usize = if self.baking { 2 } else { !self.material as usize };
+        let at = ui.ctx().animate_value_with_time(ui.id().with("mode_x"), current as f32, theme::anim(0.2));
         p.rect_filled(Rect::from_min_size(tabs.min + vec2(at * tw, 0.0), vec2(tw, 22.0)).shrink(1.0), 0.0, theme::SELECTED);
         let now = ui.input(|i| i.time);
-        for (i, (label, mat, tip)) in [("MATERIAL", true, "Material mode: the node graph (its engine is not built yet)"), ("TEXTURE", false, "Texture mode (F9)")].into_iter().enumerate() {
+        for (i, (label, tip)) in [("MATERIAL", "Material mode: the node graph (its engine is not built yet)"), ("TEXTURE", "Texture mode (F9)"), ("BAKE", "Bake mode: mesh maps (F8)")].into_iter().enumerate() {
             let r = Rect::from_min_size(tabs.min + vec2(i as f32 * tw, 0.0), vec2(tw, 22.0));
             let resp = ui.interact(r, ui.id().with(("mode_tab", i)), Sense::click()).on_hover_text(tip);
-            let on = ui.ctx().animate_bool_with_time(resp.id, self.material == mat, theme::anim(0.16));
-            let hov = ui.ctx().animate_bool_with_time(resp.id.with("h"), resp.hovered() && self.material != mat, theme::anim(0.16));
+            let on = ui.ctx().animate_bool_with_time(resp.id, current == i, theme::anim(0.16));
+            let hov = ui.ctx().animate_bool_with_time(resp.id.with("h"), resp.hovered() && current != i, theme::anim(0.16));
             p.rect_filled(r.shrink(1.0), 0.0, w::mix(Color32::TRANSPARENT, theme::WIDGET_HOVER, hov * (1.0 - on)));
             let dot = Rect::from_center_size(pos2(r.min.x + 12.0, r.center().y), vec2(5.0, 5.0));
             theme::glow(&p, dot, theme::accent(), 0.4 * on, 4);
             p.rect_filled(dot, 0.0, w::mix(Color32::TRANSPARENT, theme::accent(), on));
             p.text(r.center() + vec2(7.0 * on, 0.0), Align2::CENTER_CENTER, label, FontId::proportional(10.0), w::mix(theme::TEXT_DIM, theme::TEXT, on.max(hov)));
-            if resp.clicked() && (self.material != mat || self.baking) {
-                self.material = mat;
-                self.baking = false;
+            if resp.clicked() && current != i {
+                if i == 2 {
+                    self.open_bake();
+                } else {
+                    self.material = i == 0;
+                    self.baking = false;
+                }
                 self.mode_t = now;
             }
         }
@@ -4722,6 +4932,17 @@ impl AppState {
                 }
             });
             ui.menu_button("Viewport", |ui| {
+                for (label, key, l) in [("3D and 2D", "F1", uv::ViewLayout::Both), ("3D only", "F2", uv::ViewLayout::Only3d), ("2D only", "F3", uv::ViewLayout::Only2d)] {
+                    if ui.add(egui::Button::new(label).shortcut_text(key).selected(self.uv.layout == l)).clicked() {
+                        self.set_view_layout(l);
+                        ui.close_menu();
+                    }
+                }
+                if ui.add(egui::Button::new("Swap 3D and 2D").shortcut_text("F4")).clicked() {
+                    self.swap_views();
+                    ui.close_menu();
+                }
+                ui.separator();
                 if ui.button("Show entire mesh   F").clicked() {
                     self.scene.cam = crate::scene::Camera::new();
                     ui.close_menu();
@@ -5371,6 +5592,7 @@ impl AppState {
         let slot_thumbs: std::collections::HashMap<String, egui::TextureHandle> =
             resources.into_iter().filter_map(|r| self.source_preview(&r).map(|t| (r, t))).collect();
         let ctx_res = self.scene.texs.get(a).map(|t| (t.w, t.h)).unwrap_or((1024, 1024));
+        let mesh = self.mesh_box();
         let Some(e) = props_effect_mut(&mut self.stacks[a].layers, &path, pos, in_mask) else { return false };
         let mut changed = false;
         let mut open_picker: Option<usize> = None;
@@ -5378,7 +5600,7 @@ impl AppState {
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             match (&mut e.kind, kind) {
                 (K::Fill(f), PanelKind::Fill) => {
-                    changed |= draw_fill_section(ui, f);
+                    changed |= draw_fill_section(ui, f, mesh);
                     if f.graph.is_some() {
                         let (c, act) = graph::draw_graph_section(ui, f);
                         changed |= c;
@@ -5400,6 +5622,9 @@ impl AppState {
                             }
                             ui.add_space(4.0);
                             changed |= draw_interface_params(ui, i, proc_);
+                        }
+                        if shard_compose::native::is_native(proc_) {
+                            changed |= draw_fill_section(ui, f, mesh);
                         }
                     }
                 }
@@ -6226,6 +6451,17 @@ impl AppState {
             w::slider(ui, "Angle Jitter", &mut b.angle_jitter, 0.0..=180.0, 0, true);
             w::slider(ui, "Position Jitter", &mut b.position_jitter, 0.0..=1.0, 2, true);
         }
+        let (open, reset, _) = w::section(ui, "stroke_aids", "Symmetry and lazy mouse", true);
+        if reset {
+            (self.scene.symmetry, self.scene.lazy, self.scene.lazy_distance) = (false, false, 25.0);
+        }
+        if open {
+            let sc = &mut self.scene;
+            pen_toggle(ui, "Symmetry (mirror X)", &mut sc.symmetry);
+            pen_toggle(ui, "Lazy mouse", &mut sc.lazy);
+            w::slider(ui, "Distance", &mut sc.lazy_distance, 1.0..=200.0, 0, sc.lazy);
+        }
+        let b = &mut self.scene.brush;
         let (open, _, _) = w::section(ui, "projection", "Projection", false);
         if open {
             ui.add_enabled_ui(false, |ui| {
@@ -6407,7 +6643,7 @@ impl AppState {
     /// The viewport's own controls, floating over the free area: Painter's brush toolbar along the top and
     /// the display controls (colour profile, post-processing, channel) below its right end.
     fn viewport_chrome(&mut self, ctx: &egui::Context) {
-        let free = self.central;
+        let free = self.views;
         let card = |fill_alpha: bool| {
             egui::Frame::new()
                 .fill(if fill_alpha { theme::card() } else { theme::PANEL })
@@ -6567,7 +6803,7 @@ impl AppState {
         const COLS: usize = 3;
         const GAP: f32 = 8.0;
         const LABEL_H: f32 = 16.0;
-        let x = (menu.min.x - 8.0 - W).max(self.central.min.x + 4.0);
+        let x = (menu.min.x - 8.0 - W).max(self.views.min.x + 4.0);
         let pos = pos2(x, banner.min.y.max(menu.min.y));
         let max_h = (ctx.screen_rect().max.y - pos.y - 60.0).max(200.0);
         let frame = egui::Frame::new()
@@ -6725,7 +6961,7 @@ impl AppState {
     /// antialiasing. Closes on a click outside it or Escape.
     fn shading_popover(&mut self, ctx: &egui::Context, anchor: Rect, toggle: Rect) {
         const W: f32 = 312.0;
-        let pos = pos2((anchor.max.x - W).max(self.central.min.x + 4.0), anchor.max.y + 6.0);
+        let pos = pos2((anchor.max.x - W).max(self.views.min.x + 4.0), anchor.max.y + 6.0);
         let frame = egui::Frame::new()
             .fill(theme::PANEL_ALT)
             .stroke(Stroke::new(theme::WINDOW_STROKE, theme::BORDER_STRONG))
@@ -7049,10 +7285,15 @@ impl AppState {
                 w::form_combo(ui, l, l, v, &[v], false);
             }
             w::form_title(ui, "MESH MAPS", false, false);
+            let mut bake = false;
             w::form_row(ui, "Mesh maps", |ui| {
                 let width = ui.available_width() - 4.0;
-                ui.add_enabled(false, egui::Button::new("Bake mesh maps").min_size(egui::vec2(width, 0.0)))
+                let b = ui.add(egui::Button::new(RichText::new("Bake mesh maps").color(theme::accent_hover())).min_size(egui::vec2(width, 0.0)));
+                bake = b.on_hover_text("Open BAKE mode (F8)").clicked();
             });
+            if bake {
+                self.open_bake();
+            }
         });
     }
 
@@ -7857,12 +8098,24 @@ fn projection_label(p: Projection) -> &'static str {
     }
 }
 
+/// A projector around the whole mesh.
+fn mesh_projector((centre, half): (glam::Vec3, f32)) -> Projector {
+    Projector { position: centre.to_array(), euler: [0.0; 3], size: [half; 3], wrap: 1 }
+}
+
 /// "FILL" section of Painter's properties: projection, filtering, wrap, UV transformations, symmetry note.
-fn draw_fill_section(ui: &mut egui::Ui, f: &mut Fill) -> bool {
+fn draw_fill_section(ui: &mut egui::Ui, f: &mut Fill, mesh: (glam::Vec3, f32)) -> bool {
     let mut changed = false;
     w::form_title(ui, "FILL", true, false);
-    // evaluated: UV projection only; the others are shown as stored
-    w::form_combo(ui, "fill_proj", "Projection", projection_label(f.projection), &[projection_label(f.projection)], false);
+    const PROJECTIONS: [Projection; 5] = [Projection::Uv, Projection::Planar, Projection::Triplanar, Projection::Spherical, Projection::Cylindrical];
+    if let Some(k) = w::form_combo(ui, "fill_proj", "Projection", projection_label(f.projection), &PROJECTIONS.map(projection_label), true) {
+        let was_3d = shard_compose::is_3d(f.projection) && f.projector.is_some();
+        f.projection = PROJECTIONS[k];
+        if shard_compose::is_3d(f.projection) && !was_3d {
+            f.projector = Some(mesh_projector(mesh));
+        }
+        changed = true;
+    }
     let filt = match f.filtering {
         0 => "Nearest",
         1 => "Bilinear",
@@ -7916,6 +8169,40 @@ fn draw_fill_section(ui: &mut egui::Ui, f: &mut Fill) -> bool {
                 changed = true;
             }
         });
+    }
+    if shard_compose::is_3d(f.projection) {
+        let pr = f.projector.get_or_insert_with(|| mesh_projector(mesh));
+        ui.add_space(4.0);
+        if w::form_sub(ui, "projector", "3D projection settings", true) {
+            w::form_indent(ui, |ui| {
+                if f.projection == Projection::Planar {
+                    let now = if pr.wrap == 0 { "None (decal)" } else { "Repeat" };
+                    if let Some(k) = w::form_combo(ui, "projector_wrap", "Tiling", now, &["None (decal)", "Repeat"], true) {
+                        pr.wrap = k as i32;
+                        changed = true;
+                    }
+                }
+                let reach = 1.5 * mesh.1;
+                for (k, axis) in ["X", "Y", "Z"].into_iter().enumerate() {
+                    let c = mesh.0[k];
+                    changed |= w::form_slider(ui, &format!("Offset {axis}"), &mut pr.position[k], c - reach..=c + reach, 3);
+                }
+                for (k, axis) in ["X", "Y", "Z"].into_iter().enumerate() {
+                    let mut deg = pr.euler[k].to_degrees();
+                    if w::form_slider(ui, &format!("Rotation {axis}"), &mut deg, -180.0..=180.0, 0) {
+                        pr.euler[k] = deg.to_radians();
+                        changed = true;
+                    }
+                }
+                for (k, axis) in ["X", "Y", "Z"].into_iter().enumerate() {
+                    changed |= w::form_slider(ui, &format!("Scale {axis}"), &mut pr.size[k], 0.01 * mesh.1..=2.0 * mesh.1, 3);
+                }
+                if ui.button("Reset").clicked() {
+                    *pr = Projector { wrap: pr.wrap, ..mesh_projector(mesh) };
+                    changed = true;
+                }
+            });
+        }
     }
     w::form_title(ui, "SYMMETRY", false, false);
     let note = if matches!(f.projection, Projection::Uv) {
@@ -9010,7 +9297,7 @@ fn settings_shortcuts(ui: &mut egui::Ui) {
             }
         });
     }
-    settings_note(ui, "These are Substance 3D Painter's shortcuts. Changing them is not available yet.");
+    settings_note(ui, "These are the industry-standard shortcuts. Changing them is not available yet.");
 }
 
 #[cfg(test)]
@@ -9617,6 +9904,103 @@ mod tests {
         assert!(live > 200 && iou > 0.7 && agree as f32 > 0.95 * both as f32, "live {live} composed {composed} IoU {iou:.3} agree {agree}/{both}");
     }
 
+    /// Symmetry (L) lays every stamp again mirrored through x = 0, live and in the stored stroke (the replay mirrors
+    /// through `duplicate_matrix`): the two agree, and twice the texels are painted.
+    #[test]
+    fn symmetry_mirrors_live_and_composed() {
+        let run = |sym: bool| {
+            let mut st = AppState::blank();
+            st.scene.brush.color = [1.0, 0.0, 0.0];
+            (st.scene.brush.radius, st.scene.brush.hardness) = (20.0, 1.0);
+            st.scene.symmetry = sym;
+            let r = live_and_composed(&mut st, 0.05, 0.05);
+            let Some(EffectKind::Paint(a)) = st.stacks[0].layers[0].content.last().map(|e| &e.kind) else { panic!() };
+            (r, a.strokes[0].duplicate_count)
+        };
+        let ((plain, _), n0) = run(false);
+        let ((mirrored, iou), n1) = run(true);
+        if std::env::var_os("SHARD_TRACE_TIMING").is_some() {
+            eprintln!("symmetry: {plain} texels alone, {mirrored} mirrored, IoU {iou:.3}");
+        }
+        assert_eq!((n0, n1), (0, 1));
+        assert!(iou > 0.8, "mirrored live and composed: IoU {iou:.3}");
+        assert!(mirrored as f32 > 1.8 * plain as f32, "{mirrored} texels mirrored against {plain}");
+    }
+
+    /// Lazy mouse (D): the brush trails the pointer by the distance, so a pointer shaking within it does not
+    /// move the brush; a straight line (Shift + click) starts where the last stroke ended.
+    #[test]
+    fn lazy_mouse_and_straight_lines() {
+        let mut st = AppState::blank();
+        st.add_paint_layer();
+        let (vp, aspect) = ((800.0, 800.0), 1.0);
+        st.scene.lazy = true;
+        st.scene.lazy_distance = 40.0;
+        st.paint_begin(aspect, vp, glam::Vec2::new(0.0, 0.0));
+        let mut prev = Some(glam::Vec2::new(0.0, 0.0));
+        for i in 0..20 {
+            let j = glam::Vec2::new(if i % 2 == 0 { 0.06 } else { -0.06 }, 0.03);
+            prev = st.paint_move(aspect, vp, j, prev);
+        }
+        prev = st.paint_move(aspect, vp, glam::Vec2::new(0.3, 0.0), prev);
+        assert!(prev.is_some());
+        st.end_stroke();
+        let keys = |st: &AppState| match st.stacks[0].layers[0].content.last().map(|e| &e.kind) {
+            Some(EffectKind::Paint(a)) => a.strokes.last().map(|s| s.keys.clone()).unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        let k = keys(&st);
+        assert_eq!(k.len(), 2, "shaking within 40 px kept the brush still: {} keys", k.len());
+        let end = st.last_stroke_end.expect("the stroke's end");
+        st.scene.lazy = false;
+        assert!(st.paint_line(aspect, vp, glam::Vec2::new(0.0, -0.3), false));
+        let c = st.scene.cam.view_proj(aspect) * end.extend(1.0);
+        let from = glam::Vec2::new(c.x, c.y) / c.w;
+        let l = keys(&st);
+        let first = glam::Vec2::new(l[0].pos[0] * 2.0 - 1.0, l[0].pos[1] * 2.0 - 1.0);
+        assert!((first - from).length() < 0.02, "the line starts at the last stroke's end: {first:?} vs {from:?}");
+        let last = l.last().unwrap();
+        assert!((glam::Vec2::new(last.pos[0] * 2.0 - 1.0, last.pos[1] * 2.0 - 1.0) - glam::Vec2::new(0.0, -0.3)).length() < 0.02);
+    }
+
+    /// A stroke painted in the 2D view lands under the pointer, shows live where the composition puts it, and is
+    /// stored as a 2D stroke.
+    #[test]
+    fn strokes_in_the_2d_view() {
+        for (pressure, zoom) in [(1.0f32, 1.0f32), (0.4, 1.0), (1.0, 2.0)] {
+            let mut st = AppState::blank();
+            st.add_paint_layer();
+            (st.scene.brush.color, st.scene.brush.radius, st.scene.brush.hardness) = ([1.0, 0.0, 0.0], 20.0, 1.0);
+            st.scene.pressure = pressure;
+            let half = 0.5 * zoom;
+            st.scene.flat = Some(crate::scene::Flat { min: glam::Vec2::splat(-half), max: glam::Vec2::splat(half) });
+            let (vp, aspect) = ((1000.0, 1000.0), 1.0);
+            let mut prev = st.paint_begin(aspect, vp, glam::Vec2::new(-0.3, 0.1));
+            for i in 1..=20 {
+                prev = st.paint_move(aspect, vp, glam::Vec2::new(-0.3 + 0.03 * i as f32, 0.1), prev);
+            }
+            st.end_stroke();
+            st.scene.flat = None;
+            let Some(EffectKind::Paint(a)) = st.stacks[0].layers[0].content.last().map(|e| &e.kind) else { panic!() };
+            assert_eq!(a.strokes[0].view_type, 0);
+            let (ov, w, h) = { let (o, w, h) = st.scene.texs[0].overlay(); (o.to_vec(), w, h) };
+            let at = |u: f32, v: f32| ov[(((v * h as f32) as u32 * w + (u * w as f32) as u32) * 4 + 3) as usize];
+            assert!(at(0.5, 0.5 - 0.1 / (2.0 * half)) > 200, "under the pointer");
+            let c = st.approx_compose(0, &[0], w);
+            let img = &c.channels[&0];
+            let (mut both, mut live, mut composed) = (0, 0, 0);
+            for i in 0..(w * h) as usize {
+                let (l, c) = (ov[i * 4 + 3] > 128, img.data[i * img.n] > 0.75 && img.data[i * img.n + 1] < 0.25);
+                both += (l && c) as usize;
+                live += l as usize;
+                composed += c as usize;
+            }
+            let iou = both as f32 / (live + composed - both).max(1) as f32;
+            eprintln!("2D pressure {pressure} zoom {zoom}: live {live} composed {composed} IoU {iou:.3}");
+            assert!(live > 500 && iou > 0.93, "live {live} composed {composed} IoU {iou:.3}");
+        }
+    }
+
     /// The brush paints only on a paint layer or an open mask: on a fill layer, or with nothing selected, a
     /// stroke leaves no paint and changes no layer.
     #[test]
@@ -9973,10 +10357,19 @@ fn log_note(msg: &str) {
     eprintln!("[shard] {msg}");
 }
 
-/// Whether a layer (its children included) fills from a procedural source, which varies across the surface.
+/// Whether a layer (its children included) varies across the surface: a procedural source, or a fill placed in 3D.
 fn has_procedural_source(layers: &[Layer]) -> bool {
+    fn placed(es: &[Effect]) -> bool {
+        es.iter().any(|e| match &e.kind {
+            EffectKind::Fill(f) => shard_compose::is_3d(f.projection),
+            EffectKind::Group { children } => placed(children),
+            _ => false,
+        })
+    }
     layers.iter().any(|l| {
         l.content.iter().any(|e| matches!(&e.kind, EffectKind::Fill(f) if f.sources.iter().any(|s| matches!(s, shard_model::Source::Procedural { .. }))))
+            || placed(&l.content)
+            || l.mask.as_ref().is_some_and(|m| placed(&m.effects))
             || has_procedural_source(&l.children)
     })
 }

@@ -17,7 +17,7 @@ mod procedural;
 pub mod graph;
 pub mod native;
 pub mod penumbra;
-pub use procedural::{MeshMap, MeshMaps, NoMaps, render_size, Surface, ProjSpec, UvXform, project_sample};
+pub use procedural::{is_3d, projector_rotation, MeshMap, MeshMaps, NoMaps, render_size, Surface, ProjSpec, UvXform, project_sample};
 
 use shard_model::*;
 
@@ -1575,6 +1575,28 @@ impl Scalar {
 fn stack_effects(prev: (Content, f32), new: (Content, f32), e: &Effect, bit: u32, n: usize) -> (Content, f32) {
     let (mode, eop) = blend_for(&e.blend, bit, false);
     let plain = mode == BlendMode::NORMAL || mode.name() == "Replace";
+    if let Content::Covered(s, sc) = &new.0 {
+        // the new fill only exists where it covers: elsewhere what is below stays as it was
+        let (bi, bc) = match &prev.0 {
+            Content::Covered(i, c) => (i.clone(), Some(c.clone())),
+            Content::Map(i) => (i.clone(), None),
+            Content::Const(v) => (Image::filled(s.w, s.h, v), None),
+        };
+        let op = (eop * new.1).clamp(0.0, 1.0);
+        let mut out = Image { w: s.w, h: s.h, n, data: vec![0.0; sc.len() * n] };
+        let mut cover = vec![1.0f32; sc.len()];
+        for i in 0..sc.len() {
+            let (a, below) = (sc[i] * op, bc.as_ref().map_or(1.0, |c| c[i]));
+            let total = below + a - below * a;
+            for c in 0..n {
+                let (b, v) = (bi.data[i * bi.n + c.min(bi.n - 1)], s.data[i * s.n + c.min(s.n - 1)]);
+                let v = if plain { v } else { v + (blend(mode, b, v) - v) * below };
+                out.data[i * n + c] = if total > 0.0 { (b * below * (1.0 - a) + v * a) / total } else { v };
+            }
+            cover[i] = total;
+        }
+        return (if bc.is_some() { Content::Covered(out, Arc::new(cover)) } else { Content::Map(out) }, prev.1);
+    }
     if plain && eop >= 1.0 {
         return new;
     }
@@ -1602,7 +1624,7 @@ fn stack_effects(prev: (Content, f32), new: (Content, f32), e: &Effect, bit: u32
                 }
             };
             let (w, h) = match (&b, &s) {
-                (Content::Map(i), _) | (_, Content::Map(i)) => (i.w as usize, i.h as usize),
+                (Content::Map(i) | Content::Covered(i, _), _) | (_, Content::Map(i) | Content::Covered(i, _)) => (i.w as usize, i.h as usize),
                 _ => (1, 1),
             };
             let (bi, si) = (get(&b, w, h), get(&s, w, h));
@@ -1661,8 +1683,40 @@ pub(crate) fn sample(img: &Image, u: f32, v: f32, c: usize, n: usize) -> f32 {
 }
 
 /// Bitmap resampled to the compose resolution through the fill's UV transform (UV projection only).
+fn can_lay(f: &Fill) -> bool {
+    matches!(f.projection, Projection::Uv | Projection::Fill) || (procedural::is_3d(f.projection) && f.projector.is_some())
+}
+
+/// A picture laid on the texture as the fill places it: through its projector on the surface, or its UV transform.
+fn lay(img: &Image, f: &Fill, n: usize, ctx: &Ctx) -> Image {
+    let (w, h) = (ctx.w, ctx.h);
+    let xf = procedural::UvXform::new(&f.uv);
+    let prep = procedural::ProjPrep::new(&procedural::ProjSpec::of(f));
+    let surface = prep.as_ref().and_then(|_| ctx.opts.maps.surface(w, h));
+    let same = surface.is_none() && (img.w, img.h) == (w, h) && f.uv == UvTransform::default();
+    let mut data = vec![0.0f32; (w * h) as usize * n];
+    procedural::par_rows(&mut data, w as usize * n, |y, row| {
+        for (x, out) in row.chunks_exact_mut(n).enumerate() {
+            let i = y * w as usize + x;
+            if same {
+                let px = img.pixel(x as u32, y as u32);
+                for (c, o) in out.iter_mut().enumerate() {
+                    *o = if n == 1 && img.n >= 3 { (px[0] + px[1] + px[2]) / 3.0 } else { px[c.min(img.n - 1)] };
+                }
+            } else if let (Some(p), Some(s)) = (&prep, surface.as_ref().filter(|s| s.covered[i])) {
+                let taps = p.taps(s, i, &xf, img.w, img.h);
+                out.iter_mut().enumerate().for_each(|(c, o)| *o = taps.sample(img, c, n));
+            } else {
+                let (u, v) = xf.map((x as f32 + 0.5) / w as f32, (y as f32 + 0.5) / h as f32);
+                out.iter_mut().enumerate().for_each(|(c, o)| *o = sample(img, u, v, c, n));
+            }
+        }
+    });
+    Image { w, h, n, data }
+}
+
 fn bitmap_map(f: &Fill, resource: &str, n: usize, name: &str, ctx: &mut Ctx) -> Option<Image> {
-    if f.projection != Projection::Uv {
+    if !can_lay(f) {
         ctx.notes.push(format!("bitmap with {:?} projection on '{name}'", f.projection));
         return None;
     }
@@ -1670,20 +1724,7 @@ fn bitmap_map(f: &Fill, resource: &str, n: usize, name: &str, ctx: &mut Ctx) -> 
         ctx.notes.push(format!("bitmap resource not available on '{name}'"));
         return None;
     };
-    let xf = procedural::UvXform::new(&f.uv);
-    let (w, h) = (ctx.w, ctx.h);
-    let mut data = Vec::with_capacity((w * h) as usize * n);
-    for y in 0..h {
-        let v = (y as f32 + 0.5) / h as f32;
-        for x in 0..w {
-            let u = (x as f32 + 0.5) / w as f32;
-            let (su, sv) = xf.map(u, v);
-            for c in 0..n {
-                data.push(sample(&img, su, sv, c, n));
-            }
-        }
-    }
-    let mut out = Image { w, h, n, data };
+    let mut out = lay(&img, f, n, ctx);
     // a bitmap filling a colour channel whose values are sRGB-encoded (see `colour_encoded`) is decoded to linear
     // (SHARD_BITMAP_COLOUR_SRGB=all|none forces it for every bitmap / none)
     let decode = match std::env::var("SHARD_BITMAP_COLOUR_SRGB").ok().as_deref() {
@@ -1705,7 +1746,7 @@ fn bitmap_map(f: &Fill, resource: &str, n: usize, name: &str, ctx: &mut Ctx) -> 
 /// Channel `bit` of a procedural layer: its graph's output, laid on the texture through the fill's UV transform
 /// like a bitmap (the base colour is sRGB-encoded, as a graph holds colours).
 fn penumbra_map(f: &Fill, bit: u32, n: usize, name: &str, ctx: &mut Ctx) -> Option<Image> {
-    if f.projection != Projection::Uv {
+    if !can_lay(f) {
         ctx.notes.push(format!("procedural layer with {:?} projection on '{name}'", f.projection));
         return None;
     }
@@ -1717,31 +1758,8 @@ fn penumbra_map(f: &Fill, bit: u32, n: usize, name: &str, ctx: &mut Ctx) -> Opti
             return None;
         }
     };
-    let (w, h) = (ctx.w, ctx.h);
-    let mut data = vec![0.0f32; (w * h) as usize * n];
-    if (img.w, img.h) == (w, h) && f.uv == UvTransform::default() {
-        // the graph's size and no transform: texel for texel
-        procedural::par_rows(&mut data, w as usize * n, |y, row| {
-            for x in 0..w as usize {
-                let px = img.pixel(x as u32, y as u32);
-                for c in 0..n {
-                    row[x * n + c] = if n == 1 && img.n >= 3 { (px[0] + px[1] + px[2]) / 3.0 } else { px[c.min(img.n - 1)] };
-                }
-            }
-        });
-    } else {
-        let xf = procedural::UvXform::new(&f.uv);
-        procedural::par_rows(&mut data, w as usize * n, |y, row| {
-            let v = (y as f32 + 0.5) / h as f32;
-            for x in 0..w as usize {
-                let (su, sv) = xf.map((x as f32 + 0.5) / w as f32, v);
-                for c in 0..n {
-                    row[x * n + c] = sample(&img, su, sv, c, n);
-                }
-            }
-        });
-    }
-    let mut out = Image { w, h, n, data };
+    let mut out = lay(&img, f, n, ctx);
+    let w = ctx.w;
     if bit == 0 && n >= 3 {
         procedural::par_rows(&mut out.data, w as usize * n, |_, row| row.iter_mut().for_each(|v| *v = srgb_to_linear(v.clamp(0.0, 1.0))));
         if ctx.opts.aces_working {
@@ -1960,8 +1978,33 @@ fn scalar_to_store(s: &Scalar) -> mask_store::Value {
     }
 }
 
+/// A group's mask can read an anchor point that sits on the mask of a layer inside the group, which the stack order
+/// reaches only after the group's mask.
+fn eval_descendant_anchors(l: &Layer, ctx: &mut Ctx) {
+    fn holder<'a>(ls: &'a [Layer], uid: u64) -> Option<&'a Layer> {
+        ls.iter().find_map(|c| match &c.mask {
+            Some(m) if defines_anchor(&m.effects, uid) => Some(c),
+            _ => holder(&c.children, uid),
+        })
+    }
+    let Some(m) = l.mask.as_ref().filter(|m| m.enabled && !l.children.is_empty()) else { return };
+    let mut reads = Vec::new();
+    effect_refs(&m.effects, &mut reads);
+    for uid in reads.into_iter().filter(|u| *u != 0) {
+        if ctx.anchors.lock().unwrap().contains_key(&(uid, MASK_ANCHOR)) {
+            continue;
+        }
+        if let Some(h) = holder(&l.children, uid) {
+            let replay = std::mem::replace(&mut ctx.replay_group_decals, false);
+            let _ = mask_value(h, ctx);
+            ctx.replay_group_decals = replay;
+        }
+    }
+}
+
 /// Mask of a layer and whether it could be evaluated faithfully.
 fn mask_value(l: &Layer, ctx: &mut Ctx) -> (Scalar, bool) {
+    eval_descendant_anchors(l, ctx);
     // the replayed variant of a group mask is cached apart from the plain one (addresses are even)
     let key = l as *const Layer as usize + ctx.replay_group_decals as usize;
     let hit = ctx.masks.lock().unwrap().get(&key).cloned();
@@ -2097,6 +2140,7 @@ fn mask_effects(effects: &[Effect], mut v: Scalar, l: &Layer, ctx: &mut Ctx, npx
                         Source::Procedural { procedural, opacity, .. } => {
                             let t0 = std::time::Instant::now();
                             let gen = if let Some(values) = native::generate(procedural, ctx.w, ctx.h) {
+                                let values = lay(&Image { w: ctx.w, h: ctx.h, n: 1, data: values }, f, 1, ctx).data;
                                 Some(procedural::Generated { values, approx: String::new() })
                             } else if ctx.opts.allow_approx {
                                 procedural::generate_scaled(procedural, ctx.w, ctx.h, ctx.opts.maps, &f.uv, &procedural::ProjSpec::of(f))
@@ -2258,9 +2302,9 @@ fn mask_effects(effects: &[Effect], mut v: Scalar, l: &Layer, ctx: &mut Ctx, npx
             }
             EffectKind::Levels(lv) => {
                 v = match v {
-                    Scalar::Const(c) => Scalar::Const(lv.apply(c, 0)),
+                    Scalar::Const(c) => Scalar::Const(lv.apply(c, 0).clamp(0.0, 1.0)),
                     Scalar::Map(mut m) => {
-                        m.iter_mut().for_each(|x| *x = lv.apply(*x, 0));
+                        m.iter_mut().for_each(|x| *x = lv.apply(*x, 0).clamp(0.0, 1.0));
                         Scalar::Map(m)
                     }
                 };
@@ -2569,7 +2613,7 @@ fn rendered_content(
         || (!colour_output && std::env::var("SHARD_PROC_SRGB_ALL").is_ok_and(|v| v == "0"));
     let colour = matches!(bit, 0 | 4) && !linear_graph;
     let surface = if (spec.projector.is_some()
-        && matches!(spec.kind, Projection::Planar | Projection::Triplanar)
+        && procedural::is_3d(spec.kind)
         && std::env::var_os("SHARD_NO_PROJECTOR").is_none())
         || (spec.kind == Projection::Triplanar && std::env::var_os("SHARD_TRIPLANAR").is_some())
     {
@@ -2665,6 +2709,7 @@ fn content_value(l: &Layer, bit: u32, n: usize, acc: &Image, ctx: &mut Ctx) -> O
                     // the content built below this fill; the fill writes its own and is blended over it
                     let below = result.take();
                     for s in &f.sources {
+                        let written = result.take();
                         match s {
                             Source::Uniform { channels, color, opacity } if channels.contains(bit) => {
                                 if let Some(c) = color {
@@ -2715,9 +2760,9 @@ fn content_value(l: &Layer, bit: u32, n: usize, acc: &Image, ctx: &mut Ctx) -> O
                                     }
                                     done = true;
                                 }
-                                if let Some(values) = native::generate(procedural, ctx.w, ctx.h) {
-                                    let data = values.iter().flat_map(|v| std::iter::repeat_n(*v, n)).collect();
-                                    *result = Some((Content::Map(Image { w: ctx.w, h: ctx.h, n, data }), *opacity));
+                                if let Some(data) = native::generate(procedural, ctx.w, ctx.h) {
+                                    let img = lay(&Image { w: ctx.w, h: ctx.h, n: 1, data }, f, n, ctx);
+                                    *result = Some((Content::Map(img), *opacity));
                                     done = true;
                                 }
                                 if !done && ctx.opts.allow_approx && std::env::var_os("SHARD_NO_ORACLE").is_none() {
@@ -2767,6 +2812,31 @@ fn content_value(l: &Layer, bit: u32, n: usize, acc: &Image, ctx: &mut Ctx) -> O
                             }
                             _ => {}
                         }
+                        let picture = match s {
+                            Source::Bitmap { .. } => true,
+                            Source::Procedural { procedural, .. } => !penumbra::is_graph_source(procedural) && !native::is_native(procedural),
+                            _ => false,
+                        };
+                        // Height is signed: a 0..1 picture spans -1..1 in it (0.5 = no relief)
+                        if picture && matches!(bit, 1 | 5) {
+                            match result.as_mut() {
+                                Some((Content::Const(v), _)) => v.iter_mut().for_each(|x| *x = 2.0 * *x - 1.0),
+                                Some((Content::Map(i) | Content::Covered(i, _), _)) => i.data.iter_mut().for_each(|x| *x = 2.0 * *x - 1.0),
+                                None => {}
+                            }
+                        }
+                        if result.is_none() {
+                            *result = written;
+                        }
+                    }
+                    if f.projection == Projection::Planar && f.projector.is_some_and(|p| p.wrap == 0) {
+                        if let Some((fp, (c, op))) = planar_footprint(f, ctx).and_then(|fp| Some((fp, result.take()?))) {
+                            let img = match c {
+                                Content::Map(i) | Content::Covered(i, _) => i,
+                                Content::Const(v) => Image::filled(ctx.w, ctx.h, &v),
+                            };
+                            *result = Some((Content::Covered(img, Arc::new(fp)), op));
+                        }
                     }
                     // blend what the fill produced over the content below, with the effect's blend mode
                     *result = match (below, result.take()) {
@@ -2799,20 +2869,20 @@ fn content_value(l: &Layer, bit: u32, n: usize, acc: &Image, ctx: &mut Ctx) -> O
                             let nn = img.n;
                             for px in img.data.chunks_exact_mut(nn) {
                                 for (c, x) in px.iter_mut().enumerate() {
-                                    *x = lv.apply(*x, c);
+                                    *x = level(lv, *x, c, bit);
                                 }
                             }
                             *result = Some((Content::Covered(img, cov), op));
                         }
                         Some((Content::Const(v), op)) => {
-                            let v = v.iter().enumerate().map(|(c, x)| lv.apply(*x, c)).collect();
+                            let v = v.iter().enumerate().map(|(c, x)| level(lv, *x, c, bit)).collect();
                             *result = Some((Content::Const(v), op));
                         }
                         Some((Content::Map(mut img), op)) => {
                             let nn = img.n;
                             for px in img.data.chunks_exact_mut(nn) {
                                 for (c, x) in px.iter_mut().enumerate() {
-                                    *x = lv.apply(*x, c);
+                                    *x = level(lv, *x, c, bit);
                                 }
                             }
                             *result = Some((Content::Map(img), op));
@@ -2906,6 +2976,10 @@ fn content_value(l: &Layer, bit: u32, n: usize, acc: &Image, ctx: &mut Ctx) -> O
                                 let first = ctx.opts.maps.render_graph(p, out_id, rw, rh, Some(&fed));
                                 if std::env::var_os("SHARD_TRACE_TIMING").is_some() { eprintln!("[time]     filter render n={} {:?}", fed.n, t_r.elapsed()); }
                                 if let Some(mut r) = first {
+                                    if std::env::var_os("SHARD_TRACE_RENDER").is_some() {
+                                        let mean = |i: &Image| (0..i.n).map(|c| i.data.iter().skip(c).step_by(i.n).sum::<f32>() / (i.w * i.h) as f32).collect::<Vec<_>>();
+                                        eprintln!("[filter]   bit {bit}: in {:?} -> out {:?}", mean(&fed), mean(&r));
+                                    }
                                     // A filter graph whose output is declared grayscale (the Painter filters sharpen,
                                     // highpass...: the engine converts a colour input to luminance) is run by Painter on
                                     // the components of a colour channel, so the colour survives: once per component
@@ -3280,6 +3354,13 @@ fn has_content_anchor(l: &Layer) -> bool {
 
 /// Levels in the content of a group adjust the group's flattened result for the channels they list (a test vehicle
 /// interior's `Vehicle_Interior` stretches Roughness with one). Filters in a group's content are not applied.
+/// Levels without "clamp" can leave 0..1; only the float channels (height, displacement, normals) keep such values,
+/// the others are stored normalised.
+fn level(lv: &shard_model::Levels, x: f32, c: usize, bit: u32) -> f32 {
+    let v = lv.apply(x, c);
+    if matches!(bit, 1 | 5 | 22 | 44) { v } else { v.clamp(0.0, 1.0) }
+}
+
 fn apply_group_levels(l: &Layer, bit: u32, img: &mut Image) {
     fn walk(es: &[Effect], bit: u32, img: &mut Image) {
         for e in es.iter().filter(|e| e.visible) {
@@ -3288,7 +3369,7 @@ fn apply_group_levels(l: &Layer, bit: u32, img: &mut Image) {
                     let n = img.n;
                     for px in img.data.chunks_exact_mut(n) {
                         for (c, x) in px.iter_mut().enumerate() {
-                            *x = lv.apply(*x, c);
+                            *x = level(lv, *x, c, bit);
                         }
                     }
                 }

@@ -13,7 +13,7 @@ the original project, not "looks similar".
 | Procedurals (generators, filters) | Own GPU filters and generators for new projects; Chimera runs compiled graphs natively (in progress); exact results when a material authoring tool is installed (optional) |
 | Procedural materials (Penumbra) | Node graph editor (92 node types), live thumbnails, 2D view and 3D preview; procedural layers linked to their graph; save as material; linked copies |
 | Painting | Paint layers with colour, height, roughness and metallic, all shown live while painting and measured against the reference; pen pressure (Windows Ink, Wintab); angle, follow path, jitter; own alphas and image alphas; brush outline in the viewport. Symmetry, lazy mouse and the remaining tools still to come |
-| Projections | UV fill done; planar, tri-planar, spherical and cylindrical in progress |
+| Projections | UV, planar (decals), tri-planar, spherical and cylindrical, editable in the panel and movable in the viewport; warp still to come |
 | Viewport | Real-time PBR (HDRI, bloom, tone mapping, MSAA) and a path tracer |
 | Bake (mesh maps) | Reads the maps saved in the project; GPU baker from the mesh or a high-poly source, per texture set |
 | Export | Templates (Arma Reforger BCR/NMO, PBR Metallic Roughness, Unreal, Unity HDRP, glTF); PNG, TGA, JPEG, TIFF, BMP, EXR |
@@ -25,11 +25,11 @@ the original project, not "looks similar".
 
 1. **Editable, measured base**: GPU compositor that re-evaluates only what changed (instant previews), the
    remaining blend modes and channels, resolution and colour management.
-2. **Faithful content**: non-UV projections, geometry masks, padding, smart materials and masks, instance layers,
+2. **Faithful content**: warp projection and projection manipulators, geometry masks, padding, smart materials and masks, instance layers,
    a native procedural engine.
 3. **Real painting**: the remaining channels (normal, opacity, emissive), the full tool set (projection, polygon
    fill, smudge, clone), symmetry, lazy mouse, quick mask, pressure curves, brush presets.
-4. **See and produce**: 2D UV view, display settings, shaders, shadows and ambient occlusion, UDIM.
+4. **See and produce**: display settings, shaders, shadows and ambient occlusion, UDIM.
 5. **Complete shell**: full Layers panel, Texture Set Settings, layouts, New Project, welcome screen.
 
 ## Beyond the standard

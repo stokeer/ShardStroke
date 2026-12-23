@@ -48,6 +48,8 @@ pub struct Mesh {
     /// Source object (scene mesh name, by index into `part_names`) of every triangle; empty when unknown.
     pub tri_part: Vec<u32>,
     pub part_names: Vec<String>,
+    /// Centre and half-extent [`Mesh::normalize`] took the file's coordinates from; None for a project's own scene.
+    pub source_frame: Option<([f32; 3], f32)>,
     nodes: Vec<Node>,
     order: Vec<u32>,
 }
@@ -85,6 +87,7 @@ impl Mesh {
             set_names: vec!["Material".to_string()],
             tri_part: Vec::new(),
             part_names: Vec::new(),
+            source_frame: None,
             nodes: Vec::new(),
             order: Vec::new(),
         };
@@ -118,6 +121,7 @@ impl Mesh {
         for v in &mut self.vertices {
             v.pos = ((Vec3::from(v.pos) - c) / r).to_array();
         }
+        self.source_frame = Some((c.to_array(), r));
         self.build_bvh();
     }
 
@@ -296,6 +300,58 @@ impl Mesh {
             mesh.normalize();
         }
         mesh
+    }
+
+    /// The UV tile (column, row) triangle `t` is in; None outside the ten columns the 1001 numbering has.
+    fn uv_tile(&self, t: usize) -> Option<(u32, u32)> {
+        let uv = |k: usize| self.vertices[self.indices[3 * t + k] as usize].uv;
+        let mid = |a: usize| ((uv(0)[a] + uv(1)[a] + uv(2)[a]) / 3.0).floor();
+        let (u, v) = (mid(0), mid(1));
+        ((0.0..10.0).contains(&u) && (0.0..100.0).contains(&v)).then_some((u as u32, v as u32))
+    }
+
+    /// Whether some texture set reaches past its first UV tile.
+    pub fn has_uv_tiles(&self) -> bool {
+        (0..self.triangle_count()).any(|t| self.uv_tile(t).is_some_and(|k| k != (0, 0)))
+    }
+
+    /// Every UV tile as a texture set of its own, named `<set>.<1001 + column + 10 * row>` and moved into 0..1. Sets
+    /// inside the first tile stay as they are.
+    pub fn split_uv_tiles(self) -> Mesh {
+        if !self.has_uv_tiles() {
+            return self;
+        }
+        let tiles: Vec<(u32, u32)> = (0..self.triangle_count()).map(|t| self.uv_tile(t).unwrap_or((0, 0))).collect();
+        let mut sets: std::collections::BTreeSet<(u32, u32, u32)> = tiles.iter().zip(&self.tri_mat).map(|(&(u, v), &m)| (m, v, u)).collect();
+        for m in 0..self.set_names.len() as u32 {
+            if !sets.iter().any(|s| s.0 == m) {
+                sets.insert((m, 0, 0));
+            }
+        }
+        let sets: Vec<(u32, u32, u32)> = sets.into_iter().collect();
+        let mut out = Mesh { set_names: Vec::new(), set_ranges: Vec::new(), vertices: Vec::new(), indices: Vec::new(), tri_mat: Vec::new(), tri_part: Vec::new(), nodes: Vec::new(), order: Vec::new(), ..self.clone() };
+        for &(m, v, u) in &sets {
+            let set = out.set_names.len() as u32;
+            let whole = !sets.iter().any(|s| s.0 == m && (s.1, s.2) != (0, 0));
+            let name = &self.set_names[m as usize];
+            out.set_names.push(if whole { name.clone() } else { format!("{name}.{}", 1001 + u + 10 * v) });
+            let first = out.indices.len() as u32;
+            let mut moved: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+            for t in (0..tiles.len()).filter(|&t| self.tri_mat[t] == m && tiles[t] == (u, v)) {
+                for &i in &self.indices[3 * t..3 * t + 3] {
+                    out.indices.push(*moved.entry(i).or_insert_with(|| {
+                        let x = self.vertices[i as usize];
+                        out.vertices.push(Vertex { uv: [x.uv[0] - u as f32, x.uv[1] - v as f32], mat: set, ..x });
+                        out.vertices.len() as u32 - 1
+                    }));
+                }
+                out.tri_mat.push(set);
+                out.tri_part.extend(self.tri_part.get(t));
+            }
+            out.set_ranges.push((first, out.indices.len() as u32 - first));
+        }
+        out.build_bvh();
+        out
     }
 
     /// Centre and radius of the bounding sphere around the box of the vertices (for framing the camera).
@@ -566,4 +622,29 @@ fn ray_tri(o: Vec3, d: Vec3, p0: Vec3, p1: Vec3, p2: Vec3) -> Option<(f32, f32, 
         return None;
     }
     Some((t, u, v))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uv_tiles_become_texture_sets() {
+        // three quads in tiles 1001, 1002 and 1011 of one set, sharing no vertex, and a set inside its tile
+        let quad = |u: f32, v: f32, x: f32, mat: u32| [[0.1, 0.1], [0.9, 0.1], [0.9, 0.9], [0.1, 0.9]].map(|c| Vertex { pos: [x + c[0], c[1], 0.0], normal: [0.0, 0.0, 1.0], uv: [u + c[0], v + c[1]], mat, tangent: [0.0; 3], bitangent: [0.0; 3] });
+        let vertices: Vec<Vertex> = [quad(0.0, 0.0, 0.0, 0), quad(1.0, 0.0, 1.0, 0), quad(0.0, 1.0, 2.0, 0), quad(0.0, 0.0, 3.0, 1)].concat();
+        let mut m = Mesh::new(vertices, (0..4u32).flat_map(|q| [0, 1, 2, 0, 2, 3].map(|k| 4 * q + k)).collect());
+        m.set_names = vec!["Body".into(), "Glass".into()];
+        m.tri_mat = vec![0, 0, 0, 0, 0, 0, 1, 1];
+        m.tri_part = vec![0, 0, 1, 1, 2, 2, 3, 3];
+        m.set_ranges = vec![(0, 18), (18, 6)];
+        let s = m.clone().split_uv_tiles();
+        assert_eq!(s.set_names, ["Body.1001", "Body.1002", "Body.1011", "Glass"]);
+        assert_eq!(s.set_ranges, [(0, 6), (6, 6), (12, 6), (18, 6)]);
+        assert_eq!((s.tri_part.clone(), s.tri_mat.clone()), (m.tri_part, vec![0, 0, 1, 1, 2, 2, 3, 3]));
+        assert!(s.vertices.iter().all(|v| v.uv.iter().all(|c| (0.05..0.95).contains(c))));
+        assert!(!s.has_uv_tiles());
+        let hit = s.raycast(Vec3::new(1.5, 0.4, 5.0), Vec3::NEG_Z).expect("the second tile's quad");
+        assert_eq!(s.tri_mat[hit.tri as usize], 1);
+    }
 }

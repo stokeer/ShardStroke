@@ -3630,6 +3630,7 @@ dependencies = [
  "craft-usd",
  "glam 0.29.3",
  "png 0.17.16",
+ "rayon",
  "serde",
  "serde_json",
  "shard-compose",

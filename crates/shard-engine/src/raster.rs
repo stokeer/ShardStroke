@@ -152,6 +152,38 @@ pub fn surface(mesh: &Mesh, set: usize, w: u32, h: u32) -> shard_compose::Surfac
     shard_compose::Surface { w, h, pos, nrm, covered: cov, lo, hi }
 }
 
+/// The mesh's own world space normal, or tangent, per texel (0..1 encoded). Tangents the file does not carry follow
+/// the U direction of the triangles.
+pub fn frame_map(mesh: &Mesh, set: usize, w: u32, h: u32, tangent: bool) -> shard_compose::Image {
+    use glam::{Vec2, Vec3};
+    let s = if tangent {
+        let mut m = mesh.clone();
+        if m.vertices.iter().all(|v| v.tangent == [0.0; 3]) {
+            let mut acc = vec![Vec3::ZERO; m.vertices.len()];
+            for t in m.indices.chunks_exact(3) {
+                let v = [0, 1, 2].map(|k| &m.vertices[t[k] as usize]);
+                let (p, uv) = (v.map(|x| Vec3::from(x.pos)), v.map(|x| Vec2::from(x.uv)));
+                let (e1, e2, d1, d2) = (p[1] - p[0], p[2] - p[0], uv[1] - uv[0], uv[2] - uv[0]);
+                let det = d1.perp_dot(d2);
+                if det.abs() > 1e-12 {
+                    let u = (e1 * d2.y - e2 * d1.y) / det;
+                    t.iter().for_each(|i| acc[*i as usize] += u);
+                }
+            }
+            for (v, a) in m.vertices.iter_mut().zip(acc) {
+                v.tangent = a.normalize_or(Vec3::X).to_array();
+            }
+        }
+        m.vertices.iter_mut().for_each(|v| v.normal = v.tangent);
+        surface(&m, set, w, h)
+    } else {
+        surface(mesh, set, w, h)
+    };
+    let mut data: Vec<f32> = s.nrm.iter().flat_map(|n| n.map(|c| c * 0.5 + 0.5)).collect();
+    dilate_f32(&mut data, 3, &s.covered, w, h, 16);
+    shard_compose::Image { w, h, n: 3, data }
+}
+
 /// Grow the covered texels outwards by up to `iters` pixels (4-neighbourhood average) in an interleaved
 /// float image of `n` components. Only the moving border is visited, so large paddings stay cheap.
 pub fn dilate_f32(px: &mut [f32], n: usize, cov: &[bool], w: u32, h: u32, iters: u32) {

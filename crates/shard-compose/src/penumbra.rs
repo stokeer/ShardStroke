@@ -50,7 +50,7 @@ pub struct Kind {
     pub channel: Option<&'static str>,
 }
 
-/// Green up (OpenGL, what the viewport and the projects use) or down (DirectX).
+/// Green up (OpenGL) or down (DirectX, what the viewport, the bakes and the projects use).
 pub const NORMAL_FORMATS: &[&str] = &["OpenGL", "DirectX"];
 
 pub const BLEND_MODES: &[&str] = &["Copy", "Add", "Subtract", "Multiply", "Screen", "Overlay", "Max", "Min"];
@@ -169,7 +169,7 @@ fn build() -> Vec<Kind> {
         inputs: vec!["height"],
         params: vec![
             float("intensity", "Intensity", 1.0, 0.0, 10.0),
-            ParamSpec { id: "format".into(), label: "Format".into(), default: vec![0.0], kind: ParamKind::Choice(NORMAL_FORMATS) },
+            ParamSpec { id: "format".into(), label: "Format".into(), default: vec![1.0], kind: ParamKind::Choice(NORMAL_FORMATS) },
         ],
         channel: None,
     });
@@ -599,5 +599,21 @@ mod tests {
         let r = Evaluator::new(1 << 28).run(&g, 32, &[out, noise]);
         assert!(r[&out].as_ref().unwrap_err().contains("not connected"));
         assert!(r[&noise].is_ok());
+    }
+
+    #[test]
+    fn normals_are_green_down_and_curvature_reads_them() {
+        let mut g = MaterialGraph::new(1, "t");
+        let (dome, n, c) = (g.add("shape", [0.0; 2]), g.add("height_to_normal", [0.0; 2]), g.add("curvature", [0.0; 2]));
+        g.node_mut(dome).unwrap().params.insert("pattern".into(), Tweak::Float(2.0));
+        assert!(g.connect(dome, n, 0) && g.connect(n, c, 0));
+        let r = Evaluator::new(1 << 28).run(&g, 256, &[n, c]);
+        let at = |id: u32, x: usize, y: usize, ch: usize| {
+            let i = r[&id].as_ref().unwrap();
+            i.data[(y * 256 + x) * i.n + ch]
+        };
+        assert!(at(n, 192, 128, 0) > 0.5 && at(n, 64, 128, 0) < 0.5, "red leans right on the right side");
+        assert!(at(n, 128, 192, 1) > 0.5 && at(n, 128, 64, 1) < 0.5, "green leans down on the lower side");
+        assert!(at(c, 128, 128, 0) > 0.5, "a dome is convex");
     }
 }
