@@ -12,6 +12,7 @@ pub mod bake;
 pub mod high_cache;
 pub mod chimera;
 pub mod mesh_import;
+pub mod colour;
 pub mod compose;
 pub mod curvature;
 pub mod measure;

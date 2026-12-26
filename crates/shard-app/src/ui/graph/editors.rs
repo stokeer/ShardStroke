@@ -90,6 +90,113 @@ pub(super) fn gradient_edit(ui: &mut egui::Ui, salt: &str, label: &str, keys: &[
     changed.then(|| k.iter().flatten().copied().collect())
 }
 
+/// The shelf's textures (name, address), left by the node properties for [`picture_edit`].
+pub(super) type Textures = std::sync::Arc<Vec<(String, String)>>;
+
+pub(super) fn textures_id() -> egui::Id {
+    egui::Id::new("graph_textures")
+}
+
+/// Pick the picture of a bitmap node: one of the shelf's or a file. Its address when it changed.
+pub(super) fn picture_edit(ui: &mut egui::Ui, salt: &str, label: &str, url: &str) -> Option<String> {
+    let name = |u: &str| std::path::Path::new(u.trim_start_matches("file:")).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let mut out = None;
+    let shelf: Option<Textures> = ui.data(|d| d.get_temp(textures_id()));
+    w::form_row(ui, label, |ui| {
+        ui.horizontal(|ui| {
+            let shown = if url.is_empty() { "NONE".to_string() } else { name(url).to_uppercase() };
+            egui::ComboBox::from_id_salt(salt).selected_text(RichText::new(shown).size(9.0)).width((ui.available_width() - 60.0).max(40.0)).truncate().show_ui(ui, |ui| {
+                if ui.selectable_label(url.is_empty(), "NONE").clicked() {
+                    out = Some(String::new());
+                }
+                for (n, u) in shelf.iter().flat_map(|s| s.iter()) {
+                    if ui.selectable_label(u == url, n).clicked() {
+                        out = Some(u.clone());
+                    }
+                }
+            });
+            if ui.button("FILE").on_hover_text("Pick a picture from the disk").clicked() {
+                if let Some(f) = rfd::FileDialog::new().add_filter("Image", &super::super::new_project::IMAGE_EXTENSIONS).pick_file() {
+                    out = Some(format!("file:{}", f.to_string_lossy()));
+                }
+            }
+        });
+    });
+    out.filter(|u| u != url)
+}
+
+/// The histogram of what comes in, with handles for the input range (above) and the output range (below). `v`: input
+/// low, input high, gamma, output low, output high; the parameter changed and its value.
+pub(super) fn levels_edit(ui: &mut egui::Ui, id: u32, hist: Option<&Histogram>, v: [f32; 5]) -> Option<(&'static str, f32)> {
+    let [lo, hi, gamma, out_lo, out_hi] = v;
+    let ww = ui.available_width().max(80.0);
+    let (r, _) = ui.allocate_exact_size(vec2(ww, 116.0), Sense::hover());
+    let p = ui.painter().clone();
+    let plot = Rect::from_min_max(pos2(r.min.x + 6.0, r.min.y), pos2(r.max.x - 6.0, r.min.y + 78.0));
+    p.rect_filled(plot, 0.0, theme::WELL);
+    let at = |x: f32| plot.min.x + x.clamp(0.0, 1.0) * plot.width();
+    if let Some(h) = hist {
+        let bw = plot.width() / BINS as f32;
+        for (i, n) in h.iter().enumerate() {
+            let x = plot.min.x + i as f32 * bw;
+            let mid = (i as f32 + 0.5) / BINS as f32;
+            let on = mid >= lo.min(hi) && mid <= lo.max(hi);
+            let top = plot.max.y - n.sqrt() * (plot.height() - 4.0);
+            p.rect_filled(Rect::from_min_max(pos2(x, top), pos2(x + bw + 0.5, plot.max.y)), 0.0, if on { theme::TEXT_DIM } else { theme::BORDER_STRONG });
+        }
+    }
+    let answer = |x: f32| {
+        let t = ((x - lo) / if (hi - lo).abs() < 1e-5 { 1e-5 } else { hi - lo }).clamp(0.0, 1.0);
+        out_lo + (out_hi - out_lo) * t.powf(1.0 / gamma.max(1e-3))
+    };
+    let line: Vec<Pos2> = (0..=64).map(|i| i as f32 / 64.0).map(|x| pos2(at(x), plot.max.y - answer(x).clamp(0.0, 1.0) * plot.height())).collect();
+    p.add(egui::Shape::line(line, Stroke::new(1.0, theme::accent())));
+    p.rect_stroke(plot, 0.0, Stroke::new(1.0, theme::BORDER_STRONG), egui::StrokeKind::Inside);
+    let ramp = Rect::from_min_max(pos2(plot.min.x, r.min.y + 94.0), pos2(plot.max.x, r.min.y + 102.0));
+    for i in 0..48 {
+        let (a, b) = (i as f32 / 48.0, (i + 1) as f32 / 48.0);
+        p.rect_filled(Rect::from_min_max(pos2(at(a), ramp.min.y), pos2(at(b) + 0.5, ramp.max.y)), 0.0, Color32::from_gray((a * 255.0) as u8));
+    }
+    let mut out = None;
+    let mut handle = |key: &'static str, x: f32, y: f32, tip: &str| {
+        let hr = Rect::from_center_size(pos2(at(x), y + 5.0), vec2(12.0, 12.0));
+        let resp = ui.interact(hr, ui.id().with(("levels", id, key)), Sense::drag());
+        let col = if resp.hovered() || resp.dragged() { theme::accent() } else { theme::TEXT };
+        p.add(egui::Shape::convex_polygon(vec![pos2(hr.center().x, y), pos2(hr.center().x + 5.0, y + 9.0), pos2(hr.center().x - 5.0, y + 9.0)], col, Stroke::new(1.0, theme::BG_VIEWPORT)));
+        if resp.dragged() {
+            if let Some(q) = resp.interact_pointer_pos() {
+                out = Some((key, ((q.x - plot.min.x) / plot.width()).clamp(0.0, 1.0)));
+            }
+        }
+        resp.on_hover_text(tip);
+    };
+    handle("in_low", lo, plot.max.y + 1.0, "What becomes black");
+    handle("in_high", hi, plot.max.y + 1.0, "What becomes white");
+    handle("out_low", out_lo, ramp.max.y + 1.0, "The darkest result");
+    handle("out_high", out_hi, ramp.max.y + 1.0, "The brightest result");
+    // the middle grey: where the answer is half way
+    let mid = 0.5f32.powf(gamma.max(1e-3));
+    let mut g = None;
+    handle_gamma(ui, &p, id, at(lo + (hi - lo) * mid), plot.max.y + 1.0, |x| {
+        let t = (((x - plot.min.x) / plot.width() - lo) / if (hi - lo).abs() < 1e-5 { 1e-5 } else { hi - lo }).clamp(0.02, 0.98);
+        g = Some(t.ln() / 0.5f32.ln());
+    });
+    out.or(g.map(|g| ("gamma", g)))
+}
+
+fn handle_gamma(ui: &mut egui::Ui, p: &egui::Painter, id: u32, x: f32, y: f32, mut set: impl FnMut(f32)) {
+    let hr = Rect::from_center_size(pos2(x, y + 5.0), vec2(10.0, 12.0));
+    let resp = ui.interact(hr, ui.id().with(("levels", id, "gamma")), Sense::drag());
+    let col = if resp.hovered() || resp.dragged() { theme::accent() } else { theme::TEXT_DIM };
+    p.add(egui::Shape::convex_polygon(vec![pos2(x, y), pos2(x + 4.0, y + 9.0), pos2(x - 4.0, y + 9.0)], col, Stroke::new(1.0, theme::BG_VIEWPORT)));
+    if resp.dragged() {
+        if let Some(q) = resp.interact_pointer_pos() {
+            set(q.x);
+        }
+    }
+    resp.on_hover_text("The middle grey (gamma)");
+}
+
 /// Edit curve `points` (`x, y` each); the new points when they changed.
 pub(super) fn curve_edit(ui: &mut egui::Ui, salt: &str, label: &str, points: &[f32]) -> Option<Vec<f32>> {
     let mut pts: Vec<[f32; 2]> = points.chunks_exact(2).map(|c| [c[0], c[1]]).collect();

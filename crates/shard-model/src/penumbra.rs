@@ -33,6 +33,9 @@ pub struct MaterialGraph {
     /// Titled boxes drawn behind the nodes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub frames: Vec<Frame>,
+    /// Places on the canvas to jump between, in graph units.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub marks: Vec<[f32; 2]>,
     #[serde(default)]
     next: u32,
 }
@@ -59,6 +62,36 @@ pub struct Node {
     /// Passes its first input through unchanged.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub disabled: bool,
+    /// The user's name for it; none: the kind's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// The function of a processor node or the graph of a subgraph node. Its exposed parameters are parameters of
+    /// this node, named `<inner node>.<parameter>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inner: Option<Box<MaterialGraph>>,
+    /// Parameters read from a link: one more input each, after the kind's own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pins: Vec<String>,
+}
+
+/// Kinds that hold or bound a graph inside another.
+pub const SUBGRAPH: &str = "subgraph";
+pub const GRAPH_INPUT: &str = "graph_input";
+pub const GRAPH_OUTPUT: &str = "graph_output";
+
+impl Node {
+    /// The inner graph with this node's values of its exposed parameters.
+    pub fn instance(&self) -> Option<MaterialGraph> {
+        let mut g = (**self.inner.as_ref()?).clone();
+        for (k, t) in &self.params {
+            if let Some((n, p)) = k.split_once('.') {
+                if let Some(node) = n.parse().ok().and_then(|n| g.node_mut(n)) {
+                    node.params.insert(p.to_string(), t.clone());
+                }
+            }
+        }
+        Some(g)
+    }
 }
 
 /// The output of `from` feeds input `input` of `to`.
@@ -83,6 +116,7 @@ impl MaterialGraph {
             inherits: None,
             overrides: Vec::new(),
             frames: Vec::new(),
+            marks: Vec::new(),
             next: 1,
         }
     }
@@ -96,7 +130,7 @@ impl MaterialGraph {
 
     pub fn add(&mut self, kind: &str, pos: [f32; 2]) -> u32 {
         let id = self.fresh_id();
-        self.nodes.push(Node { id, kind: kind.into(), pos, params: BTreeMap::new(), disabled: false });
+        self.nodes.push(Node { id, kind: kind.into(), pos, params: BTreeMap::new(), disabled: false, name: None, inner: None, pins: Vec::new() });
         id
     }
 
@@ -208,6 +242,123 @@ impl MaterialGraph {
         self.links.retain(|l| !(l.to == to && l.input == input));
     }
 
+    /// Exchange what feeds the first two inputs of `id`.
+    pub fn swap_inputs(&mut self, id: u32) -> bool {
+        let mut any = false;
+        for l in self.links.iter_mut().filter(|l| l.to == id && l.input < 2) {
+            l.input = 1 - l.input;
+            any = true;
+        }
+        any
+    }
+
+    /// Nodes `graph_input` of this graph, in the order of the inputs of the node that holds it.
+    pub fn input_nodes(&self) -> Vec<u32> {
+        let mut v: Vec<u32> = self.nodes.iter().filter(|n| n.kind == GRAPH_INPUT).map(|n| n.id).collect();
+        v.sort_unstable();
+        v
+    }
+
+    /// Put `inner` back into node `host`: links to inputs it no longer has go away, the others follow their input.
+    pub fn set_inner(&mut self, host: u32, inner: MaterialGraph) {
+        let Some(node) = self.nodes.iter_mut().find(|n| n.id == host) else { return };
+        if node.kind == SUBGRAPH {
+            let old = node.inner.as_ref().map(|g| g.input_nodes()).unwrap_or_default();
+            let new = inner.input_nodes();
+            let pins = node.pins.len();
+            self.links.retain_mut(|l| {
+                if l.to != host {
+                    return true;
+                }
+                let k = l.input as usize;
+                let at = match old.get(k) {
+                    Some(id) => new.iter().position(|n| n == id),
+                    None => (k - old.len() < pins).then(|| k - old.len() + new.len()),
+                };
+                l.input = at.unwrap_or(0) as u8;
+                at.is_some()
+            });
+        }
+        node.params.retain(|k, _| match k.split_once('.') {
+            Some((n, p)) => n.parse::<u32>().is_ok_and(|n| inner.exposed.iter().any(|e| e.0 == n && e.1 == p)),
+            None => true,
+        });
+        node.inner = Some(Box::new(inner));
+    }
+
+    /// Read parameter `param` of node `id` from a link (one more input), or from its own value again. `base`: how
+    /// many inputs the node has before its parameters' ones.
+    pub fn toggle_pin(&mut self, id: u32, param: &str, base: usize) {
+        let Some(node) = self.nodes.iter_mut().find(|n| n.id == id) else { return };
+        match node.pins.iter().position(|p| p == param) {
+            Some(i) => {
+                node.pins.remove(i);
+                let at = (base + i) as u8;
+                self.links.retain(|l| !(l.to == id && l.input == at));
+                self.links.iter_mut().filter(|l| l.to == id && l.input > at).for_each(|l| l.input -= 1);
+            }
+            None => node.pins.push(param.to_string()),
+        }
+    }
+
+    /// Move the nodes `ids` into a new subgraph node: what fed them from outside becomes its inputs, the one node
+    /// read from outside its output. The new node, or why it cannot be done.
+    pub fn group(&mut self, ids: &[u32], name: &str) -> Result<u32, &'static str> {
+        let ids: Vec<u32> = ids.iter().copied().filter(|id| self.node(*id).is_some_and(|n| n.kind != GRAPH_INPUT && n.kind != GRAPH_OUTPUT && !n.kind.starts_with("out_"))).collect();
+        if ids.is_empty() {
+            return Err("select the nodes to put in the subgraph");
+        }
+        let (nodes, inside) = self.extract(&ids, false);
+        let mut outs: Vec<u32> = self.links.iter().filter(|l| ids.contains(&l.from) && !ids.contains(&l.to)).map(|l| l.from).collect();
+        if outs.is_empty() {
+            outs = ids.iter().copied().filter(|id| !inside.iter().any(|l| l.from == *id)).collect();
+        }
+        outs.sort_unstable();
+        outs.dedup();
+        let [out] = outs[..] else { return Err("only one of the nodes can be read from outside the subgraph") };
+        // the subgraph is one step: a node outside that is both fed by it and feeds it would close a loop
+        if self.links.iter().any(|l| ids.contains(&l.to) && !ids.contains(&l.from) && ids.iter().any(|i| self.depends_on(l.from, *i))) {
+            return Err("a node outside is between the selected ones: select it too");
+        }
+        let lo = nodes.iter().fold([f32::MAX; 2], |a, n| [a[0].min(n.pos[0]), a[1].min(n.pos[1])]);
+        let hi = nodes.iter().fold([f32::MIN; 2], |a, n| [a[0].max(n.pos[0]), a[1].max(n.pos[1])]);
+        let mut inner = MaterialGraph::new(0, name);
+        inner.next = nodes.iter().map(|n| n.id).max().unwrap_or(0) + 1;
+        inner.nodes = nodes;
+        inner.links = inside;
+        let feeds: Vec<Link> = self.links.iter().filter(|l| ids.contains(&l.to) && !ids.contains(&l.from)).copied().collect();
+        let mut srcs: Vec<(u32, u32)> = Vec::new();
+        for l in &feeds {
+            let pin = match srcs.iter().find(|s| s.0 == l.from) {
+                Some(s) => s.1,
+                None => {
+                    let pin = inner.add(GRAPH_INPUT, [lo[0] - 216.0, lo[1] + srcs.len() as f32 * 144.0]);
+                    srcs.push((l.from, pin));
+                    pin
+                }
+            };
+            inner.connect(pin, l.to, l.input);
+        }
+        let end = inner.add(GRAPH_OUTPUT, [hi[0] + 216.0, lo[1]]);
+        inner.connect(out, end, 0);
+        let fed: Vec<Link> = self.links.iter().filter(|l| l.from == out && !ids.contains(&l.to)).copied().collect();
+        for id in &ids {
+            self.remove(*id);
+        }
+        let host = self.add(SUBGRAPH, [(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5]);
+        if let Some(n) = self.node_mut(host) {
+            n.name = Some(name.to_string());
+            n.inner = Some(Box::new(inner));
+        }
+        for (k, (src, _)) in srcs.iter().enumerate() {
+            self.connect(*src, host, k as u8);
+        }
+        for l in fed {
+            self.connect(host, l.to, l.input);
+        }
+        Ok(host)
+    }
+
     /// This copy as `original` is now, with its own id, name and overrides.
     pub fn resolved_from(&self, original: &MaterialGraph) -> MaterialGraph {
         let mut g = original.clone();
@@ -303,6 +454,47 @@ mod tests {
         assert!(d > c);
         let back: MaterialGraph = serde_json::from_str(&serde_json::to_string(&g).unwrap()).unwrap();
         assert_eq!(back, g);
+    }
+
+    #[test]
+    fn grouping_keeps_the_links_and_inputs_follow_their_node() {
+        let mut g = MaterialGraph::new(1, "test");
+        let ids: Vec<u32> = ["perlin", "clouds", "blend", "levels", "blur"].iter().map(|k| g.add(k, [0.0; 2])).collect();
+        let [a, b, mix, lv, blur] = ids[..] else { unreachable!() };
+        g.connect(a, mix, 0);
+        g.connect(b, mix, 1);
+        g.connect(mix, lv, 0);
+        g.connect(lv, blur, 0);
+        let host = g.group(&[mix, lv], "Mix").unwrap();
+        assert_eq!((g.source(host, 0), g.source(host, 1), g.source(blur, 0)), (Some(a), Some(b), Some(host)));
+        let mut inner = *g.node(host).unwrap().inner.clone().unwrap();
+        let pins = inner.input_nodes();
+        assert_eq!((inner.source(mix, 0), inner.source(mix, 1)), (Some(pins[0]), Some(pins[1])));
+        inner.remove(pins[0]);
+        g.set_inner(host, inner);
+        assert_eq!((g.source(host, 0), g.source(host, 1)), (Some(b), None));
+
+        // a node outside that sits between two selected ones would close a loop
+        let mut g = MaterialGraph::new(1, "test");
+        let (a, b, c) = (g.add("perlin", [0.0; 2]), g.add("blur", [0.0; 2]), g.add("levels", [0.0; 2]));
+        g.connect(a, b, 0);
+        g.connect(b, c, 0);
+        assert!(g.group(&[a, c], "x").is_err());
+        assert_eq!(g.nodes.len(), 3);
+    }
+
+    #[test]
+    fn parameter_pins_are_inputs_after_the_kinds_own() {
+        let mut g = MaterialGraph::new(1, "test");
+        let (a, b, l) = (g.add("perlin", [0.0; 2]), g.add("clouds", [0.0; 2]), g.add("levels", [0.0; 2]));
+        g.toggle_pin(l, "gamma", 1);
+        g.toggle_pin(l, "out_low", 1);
+        g.connect(a, l, 1);
+        g.connect(b, l, 2);
+        g.toggle_pin(l, "gamma", 1);
+        assert_eq!((g.source(l, 1), g.source(l, 2)), (Some(b), None));
+        assert!(g.swap_inputs(l));
+        assert_eq!(g.source(l, 0), Some(b));
     }
 
     #[test]

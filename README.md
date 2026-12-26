@@ -74,6 +74,11 @@ procedural engine and a faster, more fluid workflow.
 - Imports FBX, glTF, USD, OBJ, PLY, STL, 3MF, COLLADA and Alembic meshes
 - Industry-standard shortcuts, so existing muscle memory works
 
+**Colour**
+- OpenColorIO (ACES with an ACEScg working space, or your own configuration) and ICC profiles
+- Colour space per picture, per procedural output and per exported file
+- Managed colour picker with swatches that stay between projects
+
 **Speed**
 - Only what an edit changed is composed again
 - Own GPU filters and generators for new projects

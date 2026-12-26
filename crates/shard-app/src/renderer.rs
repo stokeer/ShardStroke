@@ -173,6 +173,9 @@ pub struct Renderer {
     layout: wgpu::PipelineLayout,
     /// HDR scene target, bloom chain and post pass.
     post_pipes: PostPipes,
+    /// The table of the viewport's display and view, and what it was made for.
+    view_table: wgpu::TextureView,
+    view_of: String,
     targets: Option<Targets>,
     /// Path-traced picture instead of the rasterised one ("Path tracing" render mode).
     pub path_trace: bool,
@@ -408,6 +411,17 @@ struct U {
 @group(0) @binding(1) var hdr: texture_2d<f32>;
 @group(0) @binding(2) var smp: sampler;
 @group(0) @binding(3) var bloom: texture_2d<f32>;
+// what the project's display and view make of linear sRGB, encoded for the display; 1x1x1: plain sRGB
+@group(0) @binding(4) var view_table: texture_3d<f32>;
+
+fn through_view(x: vec3<f32>, side: f32) -> vec3<f32> {
+  let lo = log2(SHAPE);
+  let y = (log2(max(x, vec3<f32>(0.0)) + SHAPE) - lo) / (log2(64.0 + SHAPE) - lo);
+  let at = (clamp(y, vec3<f32>(0.0), vec3<f32>(1.0)) * (side - 1.0) + 0.5) / side;
+  let v = clamp(textureSampleLevel(view_table, smp, at, 0.0).rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+  // the target encodes sRGB on its own
+  return select(pow((v + 0.055) / 1.055, vec3<f32>(2.4)), v / 12.92, v <= vec3<f32>(0.04045));
+}
 
 @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
   var pos = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));
@@ -432,7 +446,10 @@ fn hash12(p: vec2<f32>) -> f32 {
 fn post(x: vec3<f32>, fp: vec2<f32>) -> vec3<f32> {
   var c = x * u.params.x;
   let on = u.post[0].x > 0.5;
-  if (on && u.post[0].y > 0.5) {
+  let side = textureDimensions(view_table).x;
+  if (side > 1u) {
+    c = through_view(c, f32(side));
+  } else if (on && u.post[0].y > 0.5) {
     c = aces(c);
   } else {
     c = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
@@ -779,7 +796,22 @@ impl PostPipes {
         };
         let post_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("post_bgl"),
-            entries: &[ubo(0), tex(1), smp, tex(3)],
+            entries: &[
+                ubo(0),
+                tex(1),
+                smp,
+                tex(3),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D3,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+            ],
         });
         let bloom_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("bloom_bgl"),
@@ -811,7 +843,7 @@ impl PostPipes {
             })
         };
         PostPipes {
-            post: pipe("post", POST_SHADER, &post_bgl, out_format, false),
+            post: pipe("post", &POST_SHADER.replace("SHAPE", &format!("{:.5}", shard_color::SHAPE)), &post_bgl, out_format, false),
             bloom_down: pipe("bloom_down", BLOOM_SHADER, &bloom_bgl, HDR_FORMAT, false),
             bloom_up: pipe("bloom_up", BLOOM_SHADER, &bloom_bgl, HDR_FORMAT, true),
             post_bgl,
@@ -825,6 +857,24 @@ impl PostPipes {
             }),
         }
     }
+}
+
+fn view_table(device: &wgpu::Device, queue: &wgpu::Queue, side: u32, data: &[[f32; 4]]) -> wgpu::TextureView {
+    let size = wgpu::Extent3d { width: side, height: side, depth_or_array_layers: side };
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("view_table"),
+        size,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D3,
+        format: wgpu::TextureFormat::Rgba16Float,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let half: Vec<half::f16> = data.iter().flatten().map(|v| half::f16::from_f32(*v)).collect();
+    let layout = wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(side * 8), rows_per_image: Some(side) };
+    queue.write_texture(tex.as_image_copy(), bytemuck::cast_slice(&half), layout, size);
+    tex.create_view(&Default::default())
 }
 
 /// Size-dependent targets: the resolved HDR scene, the bloom chain (half size and down) with the bind group of
@@ -841,7 +891,7 @@ struct Targets {
 }
 
 impl Targets {
-    fn new(device: &wgpu::Device, pipes: &PostPipes, uniforms: &wgpu::Buffer, size: (u32, u32)) -> Self {
+    fn new(device: &wgpu::Device, pipes: &PostPipes, uniforms: &wgpu::Buffer, view_table: &wgpu::TextureView, size: (u32, u32)) -> Self {
         let make_tex = |w: u32, h: u32, label: &str| {
             device.create_texture(&wgpu::TextureDescriptor {
                 label: Some(label),
@@ -903,6 +953,7 @@ impl Targets {
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&hdr) },
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&pipes.sampler) },
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&levels[0].0) },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(view_table) },
             ],
         });
         Targets { size, hdr, hdr_tex, levels, passes, post_bind }
@@ -910,6 +961,21 @@ impl Targets {
 }
 
 impl Renderer {
+    /// Show the picture through the display and view chosen in the project's color settings.
+    pub fn set_display(&mut self, m: &shard_color::Manager) {
+        const SIDE: usize = 65;
+        let of = if m.settings.display.is_empty() { String::new() } else { format!("{}|{}|{}", m.key(), m.settings.display, m.settings.view) };
+        if of == self.view_of {
+            return;
+        }
+        self.view_table = match m.view_table(SIDE) {
+            Some(t) => view_table(&self.device, &self.queue, SIDE as u32, &t),
+            None => view_table(&self.device, &self.queue, 1, &[[0.0; 4]]),
+        };
+        self.view_of = of;
+        self.targets = None;
+    }
+
     pub async fn new(
         instance: &wgpu::Instance,
         surface: Option<&wgpu::Surface<'_>>,
@@ -1162,6 +1228,7 @@ impl Renderer {
             contents: bytemuck::cast_slice(&mesh.indices),
             usage: wgpu::BufferUsages::INDEX,
         });
+        let view_table = view_table(&device, &queue, 1, &[[0.0; 4]]);
         let mut r = Self {
             device,
             queue,
@@ -1191,6 +1258,8 @@ impl Renderer {
             shader,
             layout,
             post_pipes: post,
+            view_table,
+            view_of: String::new(),
             targets: None,
             path_trace: false,
             pt: None,
@@ -1752,7 +1821,7 @@ impl Renderer {
         let _ = self.depth_view(size);
         self.ensure_msaa(size);
         if self.targets.as_ref().is_none_or(|t| t.size != size) {
-            self.targets = Some(Targets::new(&self.device, &self.post_pipes, &self.uniform_buf, size));
+            self.targets = Some(Targets::new(&self.device, &self.post_pipes, &self.uniform_buf, &self.view_table, size));
         }
         let targets = self.targets.as_ref().unwrap();
         let depth = &self.depth.as_ref().unwrap().0;

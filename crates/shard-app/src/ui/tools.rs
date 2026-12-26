@@ -195,7 +195,7 @@ impl AppState {
         }
         let Some(ls) = self.layer_stroke.take() else { return };
         let brush = self.scene.brush;
-        let color = brush_values(&brush);
+        let color = brush_values(&brush, &self.colours());
         let gen = self.refine_gen.get(ls.set).copied().unwrap_or(0);
         let Some(l) = ed::layer_at_mut(&mut self.stacks[ls.set].layers, &ls.path) else { return };
         match l.content.last_mut().map(|e| &mut e.kind) {

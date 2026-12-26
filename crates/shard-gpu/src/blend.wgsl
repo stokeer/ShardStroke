@@ -54,6 +54,7 @@ fn blend(mode: u32, b: f32, s: f32) -> f32 {
             return min(b / (1.0 - s2), 1.0);
         }
         case 22u: { if (s < 0.5) { return min(b, 2.0 * s); } return max(b, 2.0 * (s - 0.5)); }
+        case 23u: { return b + s; }
         default: { return s; }
     }
 }

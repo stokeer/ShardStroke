@@ -291,7 +291,7 @@ fn procedural(p: &Object) -> Procedural {
             .map(|o| ProceduralOutput {
                 id: o.get("identifier").and_then(Value::as_str).unwrap_or("").to_string(),
                 channels: channels(o.get("channelTypes")),
-                color_space: o.get("workflowLegacy").and_then(Value::as_i64).unwrap_or(0) as i32,
+                space: chosen_space(o),
             })
             .collect(),
         resolution: Default::default(),
@@ -316,6 +316,15 @@ fn procedural(p: &Object) -> Procedural {
     }
 }
 
+/// The color space chosen for one picture or graph output; `None` leaves it to the project.
+fn chosen_space(o: &Object) -> Option<String> {
+    let named = ["workflowOCIO", "workflowACE"].iter().find_map(|k| o.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()));
+    let code = |k: &str| o.get(k).and_then(Value::as_i64).unwrap_or(0) as usize;
+    let main = ["", "raw", "working", "srgb"].get(code("main")).copied();
+    let legacy = ["", "Linear", "srgb", "data", "data_signed", "normal_gl", "normal_dx"].get(code("workflowLegacy")).copied();
+    named.or(main.filter(|s| !s.is_empty())).or(legacy.filter(|s| !s.is_empty())).map(str::to_string)
+}
+
 fn source(s: &Object) -> Source {
     let ch = channels(s.get("channelTypes"));
     let op = f32_of(s.get("opacity")).unwrap_or(1.0);
@@ -328,6 +337,7 @@ fn source(s: &Object) -> Source {
                 .and_then(Value::as_str)
                 .map(str::to_string),
             opacity: op,
+            space: sub(s, "bitmap").and_then(|b| sub(b, "colorSpaceOverride")).and_then(chosen_space),
         },
         "DataSourceProcedural" => {
             let mut p = sub(s, "procedural").map(procedural).unwrap_or_default();
@@ -681,5 +691,22 @@ fn layer(o: &Object) -> Layer {
             .map(|s| list(s, "items").iter().rev().filter_map(Value::as_object).map(layer).collect())
             .unwrap_or_default(),
         excluded_parts: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn color_space_choices_are_read() {
+        let read = |main: i64, legacy: i64, ocio: &str| {
+            let props = vec![("main".into(), Value::Int(main)), ("workflowLegacy".into(), Value::Int(legacy)), ("workflowOCIO".into(), Value::Str(ocio.into()))];
+            chosen_space(&Object { class: "DataColorSpaceOverride".into(), props })
+        };
+        assert_eq!(read(0, 0, ""), None);
+        assert_eq!(read(0, 0, "ACES - ACEScg").as_deref(), Some("ACES - ACEScg"));
+        assert_eq!([1, 2, 3].map(|m| read(m, 0, "").unwrap()), ["raw", "working", "srgb"]);
+        assert_eq!([1, 2, 3, 4, 5, 6].map(|l| read(0, l, "").unwrap()), ["Linear", "srgb", "data", "data_signed", "normal_gl", "normal_dx"]);
     }
 }

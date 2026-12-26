@@ -459,7 +459,7 @@ impl SetMaps<'_> {
                 Tweak::Float2(v) => format!("{},{}", v[0], v[1]),
                 Tweak::Float3(v) => format!("{},{},{}", v[0], v[1], v[2]),
                 Tweak::Float4(v) => format!("{},{},{},{}", v[0], v[1], v[2], v[3]),
-                Tweak::Other | Tweak::List(_) => continue,
+                Tweak::Other | Tweak::List(_) | Tweak::Text(_) => continue,
             };
             values.push((k.clone(), v));
         }
@@ -646,7 +646,7 @@ pub fn compose_job_masks(
     if let Some(m) = &set_maps {
         prewarm(&doc.layers, m, res);
     }
-    let opts = shard_compose::Options { gpu: gpu_compositor(), bitmaps: provider, maps, strokes, skip_unsupported: true, allow_approx: true, aces_working: bitmaps.is_some_and(|b| b.aces_working()) };
+    let opts = shard_compose::Options { gpu: gpu_compositor(), bitmaps: provider, maps, strokes, skip_unsupported: true, allow_approx: true, colour: bitmaps.map_or_else(shard_color::Manager::legacy, |b| b.colour()) };
     let (c, masks) = shard_compose::compose_with_masks(doc, res, res, bits, &opts);
     // The masks kept for the mask view: up to 1024 wide (it was 512, which looked blurry on a 2K set), box
     // filtered down, and halved while the whole set would exceed ~96 MB of 8-bit data.
@@ -792,7 +792,7 @@ pub fn mask_job(
     if std::env::var_os("SHARD_TRACE").is_some() {
         eprintln!("[mask job] stroke raster: {:?} (built: {})", t0.elapsed(), raster.is_some());
     }
-    let opts = shard_compose::Options { gpu: gpu_compositor(), bitmaps: provider, maps, strokes, skip_unsupported: true, allow_approx: true, aces_working: bitmaps.is_some_and(|b| b.aces_working()) };
+    let opts = shard_compose::Options { gpu: gpu_compositor(), bitmaps: provider, maps, strokes, skip_unsupported: true, allow_approx: true, colour: bitmaps.map_or_else(shard_color::Manager::legacy, |b| b.colour()) };
     shard_compose::layer_mask(doc, path, res, res, &opts)
 }
 
@@ -857,11 +857,11 @@ pub fn thumbs_job(
             prewarm(&doc.layers, m, res);
         }
     }
-    let opts = shard_compose::Options { gpu: gpu_compositor(), bitmaps: provider, maps, strokes, skip_unsupported: true, allow_approx: true, aces_working: bitmaps.is_some_and(|b| b.aces_working()) };
+    let opts = shard_compose::Options { gpu: gpu_compositor(), bitmaps: provider, maps, strokes, skip_unsupported: true, allow_approx: true, colour: bitmaps.map_or_else(shard_color::Manager::legacy, |b| b.colour()) };
     let t = shard_compose::thumbnails(doc, res, res, bit, &opts);
     let out_size = (res / 2).max(1);
     // colour channels are stored linear; the picture shows them sRGB-encoded
-    let encode = matches!(bit, 0 | 4);
+    let encode = shard_compose::is_colour(bit);
     let q = |v: f32| ((if encode { shard_compose::linear_to_srgb(v.clamp(0.0, 1.0)) } else { v.clamp(0.0, 1.0) }) * 255.0 + 0.5) as u8;
     // average of the 2x2 block under each output pixel, per component
     let reduce = |img: &shard_compose::Image| -> Vec<u8> {
@@ -944,7 +944,7 @@ pub fn compose_job(
     if std::env::var_os("SHARD_TRACE_TIMING").is_some() {
         eprintln!("[time] setup + prewarm: {:?}", t_setup.elapsed());
     }
-    let opts = shard_compose::Options { gpu: gpu_compositor(), bitmaps: provider, maps, strokes, skip_unsupported: true, allow_approx: true, aces_working: bitmaps.is_some_and(|b| b.aces_working()) };
+    let opts = shard_compose::Options { gpu: gpu_compositor(), bitmaps: provider, maps, strokes, skip_unsupported: true, allow_approx: true, colour: bitmaps.map_or_else(shard_color::Manager::legacy, |b| b.colour()) };
     shard_compose::compose_with(doc, res, res, bits, &opts)
 }
 

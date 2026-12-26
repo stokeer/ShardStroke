@@ -22,6 +22,9 @@ const MODES: [&str; 23] = [
 
 /// The shader id of a mode, `None` when the GPU path does not have it (the caller composes on the CPU).
 pub fn mode_id(mode: BlendMode) -> Option<u32> {
+    if mode == BlendMode::OPEN_ADD {
+        return Some(MODES.len() as u32);
+    }
     MODES.iter().position(|m| *m == mode.name()).map(|i| i as u32)
 }
 
@@ -281,8 +284,8 @@ mod tests {
         let (w, h, n) = (64u32, 32u32, 3usize);
         let npx = (w * h) as usize;
         let mut seed = 0x9E37_79B9;
-        for name in MODES {
-            let mode = (0..64u8).map(BlendMode).find(|m| m.name() == name).expect(name);
+        let named = MODES.map(|name| (name, (0..64u8).map(BlendMode).find(|m| m.name() == name).expect(name)));
+        for (name, mode) in named.into_iter().chain([("open add", BlendMode::OPEN_ADD)]) {
             for covered in [false, true] {
                 for const_src in [false, true] {
                     let acc: Vec<f32> = (0..npx * n).map(|_| rng(&mut seed)).collect();

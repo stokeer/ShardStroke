@@ -3,10 +3,11 @@
 //!
 //! ```text
 //! u32 count, then count x { QString key (u32 byte-len + UTF-16BE), QVariant value }
-//! keys: width, height, pitch (bytes per row), format (BGRA8 | LUM8 | RGBA16F | LUM16),
+//! keys: width, height, pitch (bytes per row), format (BGRA8 | LUM8 | LUM16 | RGBA16 | RGBA16F | RGBA32F | LUM16F |
+//!       LUM32F),
 //!       compression ("lz4" | "jp2"), dataSizeRaw, dataSizeLZ4, ICCdataSize, colorSpace, alphaFormat,
 //!       flags, version ("v2"), tilesCount (jp2 only)
-//! payload (lz4): [ICC profile bytes (ICCdataSize)] + one LZ4 *block* decoding to dataSizeRaw bytes
+//! payload (lz4): one LZ4 *block* decoding to dataSizeRaw bytes, then the ICC profile (ICCdataSize bytes)
 //! ```
 //! `jp2` (JPEG 2000, tiled) is recognised but not decoded.
 
@@ -35,7 +36,30 @@ pub enum PixelFormat {
     Rgba16,
     Bgra8,
     Rgba16F,
+    Rgba32F,
+    Lum16F,
+    Lum32F,
     Other(String),
+}
+
+impl PixelFormat {
+    fn named(name: &str) -> Self {
+        match name {
+            "LUM8" => PixelFormat::Lum8,
+            "LUM16" => PixelFormat::Lum16,
+            "LUM16F" => PixelFormat::Lum16F,
+            "LUM32F" => PixelFormat::Lum32F,
+            "RGBA16" => PixelFormat::Rgba16,
+            "BGRA8" => PixelFormat::Bgra8,
+            "RGBA16F" => PixelFormat::Rgba16F,
+            "RGBA32F" => PixelFormat::Rgba32F,
+            other => PixelFormat::Other(other.to_string()),
+        }
+    }
+
+    pub fn is_grey(&self) -> bool {
+        matches!(self, PixelFormat::Lum8 | PixelFormat::Lum16 | PixelFormat::Lum16F | PixelFormat::Lum32F)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -47,6 +71,8 @@ pub struct PainterImage {
     pub format: PixelFormat,
     pub color_space: i32,
     pub alpha_format: i32,
+    /// The ICC profile stored with the picture.
+    pub icc: Option<Vec<u8>>,
     pub data: Vec<u8>,
 }
 
@@ -145,14 +171,7 @@ pub fn info(bytes: &[u8]) -> Result<ImageInfo, ImageError> {
         let v = r.variant()?;
         m.insert(k, v);
     }
-    let format = match string(&m, "format").unwrap_or("") {
-        "LUM8" => PixelFormat::Lum8,
-        "LUM16" => PixelFormat::Lum16,
-        "RGBA16" => PixelFormat::Rgba16,
-        "BGRA8" => PixelFormat::Bgra8,
-        "RGBA16F" => PixelFormat::Rgba16F,
-        other => PixelFormat::Other(other.to_string()),
-    };
+    let format = PixelFormat::named(string(&m, "format").unwrap_or(""));
     Ok(ImageInfo {
         width: int(&m, "width").ok_or_else(|| ImageError::Format("no width".into()))? as u32,
         height: int(&m, "height").ok_or_else(|| ImageError::Format("no height".into()))? as u32,
@@ -179,20 +198,13 @@ pub fn decode(bytes: &[u8]) -> Result<PainterImage, ImageError> {
     let pitch = int(&m, "pitch").unwrap_or(0) as u32;
     let raw_size = int(&m, "dataSizeRaw").unwrap_or(0) as usize;
     let icc = int(&m, "ICCdataSize").unwrap_or(0) as usize;
-    let format = match string(&m, "format").unwrap_or("") {
-        "LUM8" => PixelFormat::Lum8,
-        "LUM16" => PixelFormat::Lum16,
-        "RGBA16" => PixelFormat::Rgba16,
-        "BGRA8" => PixelFormat::Bgra8,
-        "RGBA16F" => PixelFormat::Rgba16F,
-        other => PixelFormat::Other(other.to_string()),
-    };
+    let profile = bytes.len().checked_sub(icc).filter(|at| icc > 0 && *at >= r.p).map(|at| bytes[at..].to_vec());
+    let format = PixelFormat::named(string(&m, "format").unwrap_or(""));
     match string(&m, "compression").unwrap_or("") {
         "lz4" => {}
         "jp2" => {
             let tiles = int(&m, "tilesCount").unwrap_or(0) as usize;
-            let start = r.p + icc;
-            let data = decode_jp2_tiles(bytes, start, tiles, width, height, &format)?;
+            let data = decode_jp2_tiles(bytes, r.p, tiles, width, height, &format)?;
             let bpp = if format == PixelFormat::Rgba16 { 8 } else { 2 };
             let pitch = width * bpp;
             return Ok(PainterImage {
@@ -202,15 +214,15 @@ pub fn decode(bytes: &[u8]) -> Result<PainterImage, ImageError> {
                 format,
                 color_space: int(&m, "colorSpace").unwrap_or(0) as i32,
                 alpha_format: int(&m, "alphaFormat").unwrap_or(0) as i32,
+                icc: profile,
                 data,
             });
         }
         other => return Err(ImageError::Unsupported(format!("compression {other}"))),
     }
     let lz4 = int(&m, "dataSizeLZ4").unwrap_or(0) as usize;
-    let start = r.p + icc;
     let payload = bytes
-        .get(start..start + lz4)
+        .get(r.p..r.p + lz4)
         .ok_or_else(|| ImageError::Format("payload out of range".into()))?;
     let data = lz4_flex::block::decompress(payload, raw_size)
         .map_err(|e| ImageError::Format(format!("lz4: {e}")))?;
@@ -224,6 +236,7 @@ pub fn decode(bytes: &[u8]) -> Result<PainterImage, ImageError> {
         format,
         color_space: int(&m, "colorSpace").unwrap_or(0) as i32,
         alpha_format: int(&m, "alphaFormat").unwrap_or(0) as i32,
+        icc: profile,
         data,
     })
 }
@@ -353,6 +366,21 @@ impl PainterImage {
                     }
                 }
             }
+            PixelFormat::Lum16F => {
+                for y in 0..self.height {
+                    out.extend(self.row(y, 2).chunks_exact(2).map(|p| f16_to_f32(u16::from_le_bytes([p[0], p[1]]))).flat_map(|v| [v, v, v, 1.0]));
+                }
+            }
+            PixelFormat::Lum32F => {
+                for y in 0..self.height {
+                    out.extend(self.row(y, 4).chunks_exact(4).map(|p| f32::from_le_bytes([p[0], p[1], p[2], p[3]])).flat_map(|v| [v, v, v, 1.0]));
+                }
+            }
+            PixelFormat::Rgba32F => {
+                for y in 0..self.height {
+                    out.extend(self.row(y, 16).chunks_exact(4).map(|p| f32::from_le_bytes([p[0], p[1], p[2], p[3]])));
+                }
+            }
             PixelFormat::Bgra8 => {
                 for y in 0..self.height {
                     for p in self.row(y, 4).chunks_exact(4) {
@@ -438,8 +466,55 @@ impl PainterImage {
                     }
                 }
             }
+            PixelFormat::Rgba32F | PixelFormat::Lum16F | PixelFormat::Lum32F => out.extend(self.to_rgba_f32()?.iter().map(|v| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8)),
             PixelFormat::Other(ref s) => return Err(ImageError::Unsupported(format!("pixel format {s}"))),
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text(s: &str) -> Vec<u8> {
+        let u: Vec<u8> = s.encode_utf16().flat_map(u16::to_be_bytes).collect();
+        [&(u.len() as u32).to_be_bytes()[..], &u].concat()
+    }
+
+    /// One texel of `pixel` bytes (16 of them), then a profile.
+    fn picture(format: &str, pixel: &[u8; 16], width: u32, icc: &[u8]) -> Vec<u8> {
+        let number = |k: &str, v: u32| [&text(k)[..], &[0, 0, 0, 2, 0], &v.to_be_bytes()].concat();
+        let word = |k: &str, v: &str| [&text(k)[..], &[0, 0, 0, 10, 0], &text(v)].concat();
+        let mut b = 8u32.to_be_bytes().to_vec();
+        for (k, v) in [("width", width), ("height", 1), ("pitch", 16), ("dataSizeRaw", 16), ("dataSizeLZ4", 18), ("ICCdataSize", icc.len() as u32)] {
+            b.extend(number(k, v));
+        }
+        b.extend(word("format", format));
+        b.extend(word("compression", "lz4"));
+        b.extend([0xf0, 1]);
+        b.extend(pixel);
+        b.extend(icc);
+        b
+    }
+
+    #[test]
+    fn a_profile_follows_the_pixels() {
+        let img = decode(&picture("BGRA8", &[7; 16], 4, b"profile")).unwrap();
+        assert_eq!((img.data, img.icc.as_deref()), (vec![7; 16], Some(&b"profile"[..])));
+        assert!(decode(&picture("BGRA8", &[7; 16], 4, b"")).unwrap().icc.is_none());
+    }
+
+    #[test]
+    fn float_pictures_keep_their_values() {
+        let four = |v: [f32; 4]| -> [u8; 16] { v.map(f32::to_le_bytes).concat().try_into().unwrap() };
+        let rgba = decode(&picture("RGBA32F", &four([2.0, -0.5, 0.25, 1.0]), 1, b"")).unwrap();
+        assert_eq!(rgba.to_rgba_f32().unwrap(), [2.0, -0.5, 0.25, 1.0]);
+        assert_eq!(rgba.to_rgba8().unwrap(), [255, 0, 64, 255]);
+        let grey = decode(&picture("LUM32F", &four([2.0, 0.5, 0.0, 1.0]), 4, b"")).unwrap();
+        assert!(grey.format.is_grey());
+        assert_eq!(grey.to_rgba_f32().unwrap()[..8], [2.0, 2.0, 2.0, 1.0, 0.5, 0.5, 0.5, 1.0]);
+        let half = decode(&picture("LUM16F", &[0x00, 0x3c, 0x00, 0x40, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 8, b"")).unwrap();
+        assert_eq!(half.to_rgba_f32().unwrap()[..8], [1.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 1.0]);
     }
 }

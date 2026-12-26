@@ -145,14 +145,13 @@ fn cache_truth(proj: &Project, set: usize, res: u32) -> Option<SetTruth> {
         (img.get_over(i, k, &shard_compose::default_value(bit)) * 255.0 + 0.5).clamp(0.0, 255.0) as u8
     };
     // a project blending in ACEScg caches its colour in ACEScg (sRGB-encoded): brought to sRGB like the export
-    let aces = crate::bitmaps::ProjectBitmaps::open(&proj.path, 1024).is_some_and(|b| b.aces_working());
+    let colours = crate::bitmaps::ProjectBitmaps::open(&proj.path, 1024).map_or_else(shard_color::Manager::legacy, |b| b.colour());
     let colour = |img: &shard_formats::texcache::CacheImage, i: usize, bit: u32| -> [u8; 4] {
-        if !aces {
+        let Some(m) = colours.from_working() else {
             return [byte(img, i, 0, bit), byte(img, i, 1, bit), byte(img, i, 2, bit), 255];
-        }
+        };
         let bg = shard_compose::default_value(bit);
         let l = [0, 1, 2].map(|k| shard_compose::srgb_to_linear(img.get_over(i, k, &bg).clamp(0.0, 1.0)));
-        let m = &shard_compose::ACESCG_TO_SRGB;
         let q = |r: &[f32; 3]| (shard_compose::linear_to_srgb((r[0] * l[0] + r[1] * l[1] + r[2] * l[2]).clamp(0.0, 1.0)) * 255.0 + 0.5) as u8;
         [q(&m[0]), q(&m[1]), q(&m[2]), 255]
     };

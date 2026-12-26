@@ -5,6 +5,7 @@
 use egui::{pos2, vec2, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, UiBuilder};
 use shard_model::{Effect, EffectKind, Layer, Source};
 
+use super::colour::{color32, to8};
 use super::AppState;
 use crate::icons::Icon;
 use crate::paint::Tool;
@@ -24,19 +25,21 @@ enum Section {
     Color,
     Brush,
     RecentColors,
+    Swatches,
     ProjectColors,
     RecentBrushes,
 }
 
 impl Section {
-    const ALL: [Section; 5] =
-        [Section::Color, Section::Brush, Section::RecentColors, Section::ProjectColors, Section::RecentBrushes];
+    const ALL: [Section; 6] =
+        [Section::Color, Section::Brush, Section::RecentColors, Section::Swatches, Section::ProjectColors, Section::RecentBrushes];
 
     fn key(self) -> &'static str {
         match self {
             Section::Color => "color",
             Section::Brush => "brush",
             Section::RecentColors => "recent_colors",
+            Section::Swatches => "swatches",
             Section::ProjectColors => "project_colors",
             Section::RecentBrushes => "recent_brushes",
         }
@@ -47,6 +50,7 @@ impl Section {
             Section::Color => "Colour picker",
             Section::Brush => "Brush and tool",
             Section::RecentColors => "Recent colours",
+            Section::Swatches => "Swatches",
             Section::ProjectColors => "Project colours",
             Section::RecentBrushes => "Recent brushes",
         }
@@ -114,19 +118,11 @@ impl Default for QuickPanel {
     }
 }
 
-fn to8(c: [f32; 3]) -> [u8; 3] {
-    c.map(|v| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8)
-}
-
-fn color32(c: [u8; 3]) -> Color32 {
-    Color32::from_rgb(c[0], c[1], c[2])
-}
-
-fn hex(c: [u8; 3]) -> String {
+pub(super) fn hex(c: [u8; 3]) -> String {
     format!("#{:02X}{:02X}{:02X}", c[0], c[1], c[2])
 }
 
-fn rgb_to_hsv(c: [f32; 3]) -> [f32; 3] {
+pub(super) fn rgb_to_hsv(c: [f32; 3]) -> [f32; 3] {
     let (r, g, b) = (c[0], c[1], c[2]);
     let max = r.max(g).max(b);
     let d = max - r.min(g).min(b);
@@ -142,7 +138,7 @@ fn rgb_to_hsv(c: [f32; 3]) -> [f32; 3] {
     [h, if max > 0.0 { d / max } else { 0.0 }, max]
 }
 
-fn hsv_to_rgb([h, s, v]: [f32; 3]) -> [f32; 3] {
+pub(super) fn hsv_to_rgb([h, s, v]: [f32; 3]) -> [f32; 3] {
     let h6 = h.rem_euclid(1.0) * 6.0;
     let f = |n: f32| {
         let k = (n + h6).rem_euclid(6.0);
@@ -152,33 +148,33 @@ fn hsv_to_rgb([h, s, v]: [f32; 3]) -> [f32; 3] {
 }
 
 /// Base colours (sRGB) of the uniform fills of `layers`, in stack order, without repeats.
-fn palette_of(layers: &[Layer], out: &mut Vec<[u8; 3]>) {
-    fn effects(es: &[Effect], out: &mut Vec<[u8; 3]>) {
+fn palette_of(layers: &[Layer], m: &shard_color::Manager, out: &mut Vec<[u8; 3]>) {
+    fn effects(es: &[Effect], m: &shard_color::Manager, out: &mut Vec<[u8; 3]>) {
         for e in es {
             match &e.kind {
                 EffectKind::Fill(f) => {
                     for s in &f.sources {
                         if let Source::Uniform { channels, color: Some(c), .. } = s {
-                            let c8 = to8(c.map(shard_compose::linear_to_srgb));
+                            let c8 = to8(m.leave(*c).map(shard_compose::linear_to_srgb));
                             if channels.contains(0) && !out.contains(&c8) && out.len() < PALETTE_MAX {
                                 out.push(c8);
                             }
                         }
                     }
                 }
-                EffectKind::Group { children } => effects(children, out),
+                EffectKind::Group { children } => effects(children, m, out),
                 _ => {}
             }
         }
     }
     for l in layers {
-        effects(&l.content, out);
-        palette_of(&l.children, out);
+        effects(&l.content, m, out);
+        palette_of(&l.children, m, out);
     }
 }
 
 /// A colour swatch; returns its response (click = use the colour).
-fn swatch(ui: &mut egui::Ui, c: [u8; 3], size: f32, current: bool) -> egui::Response {
+pub(super) fn swatch(ui: &mut egui::Ui, c: [u8; 3], size: f32, current: bool) -> egui::Response {
     let (r, resp) = ui.allocate_exact_size(vec2(size, size), Sense::click());
     let p = ui.painter();
     p.rect_filled(r, 0.0, color32(c));
@@ -217,7 +213,7 @@ impl AppState {
         };
         let mut pal = Vec::new();
         if let Some(st) = self.stacks.get(self.active()) {
-            palette_of(&st.layers, &mut pal);
+            palette_of(&st.layers, &self.colours(), &mut pal);
         }
         self.quick.palette = pal;
     }
@@ -434,6 +430,13 @@ impl AppState {
                 let recent = self.config.recent_colors.clone();
                 self.quick_swatch_row(ui, "Recent colours", &recent, "Colours you paint with appear here.");
             }
+            Section::Swatches => {
+                caption(ui, "Swatches");
+                if let Some(c) = super::colour::swatch_row(ui, to8(self.scene.brush.color), 22.0) {
+                    self.quick.alt_color = self.scene.brush.color;
+                    self.scene.brush.color = c.map(|v| v as f32 / 255.0);
+                }
+            }
             Section::ProjectColors => {
                 let pal = self.quick.palette.clone();
                 self.quick_swatch_row(ui, "Project colours", &pal, "No uniform base colours in this texture set.");
@@ -498,73 +501,15 @@ impl AppState {
 
     /// Saturation / value square, hue strip, current and second colour, eyedropper.
     fn quick_color(&mut self, ui: &mut egui::Ui) {
-        const N: usize = 16;
-        let [h, s, v] = self.quick.hsv;
-        let (area, _) = ui.allocate_exact_size(vec2(222.0, 150.0), Sense::hover());
-        let sq = Rect::from_min_size(area.min, vec2(194.0, 150.0));
-        let strip = Rect::from_min_max(pos2(sq.max.x + 8.0, sq.min.y), area.max);
-        let p = ui.painter().clone();
-        let mut mesh = egui::Mesh::default();
-        for j in 0..=N {
-            for i in 0..=N {
-                let (si, vj) = (i as f32 / N as f32, 1.0 - j as f32 / N as f32);
-                let at = pos2(sq.min.x + si * sq.width(), sq.min.y + (j as f32 / N as f32) * sq.height());
-                mesh.colored_vertex(at, color32(to8(hsv_to_rgb([h, si, vj]))));
-            }
-        }
-        let row = (N + 1) as u32;
-        for j in 0..N as u32 {
-            for i in 0..N as u32 {
-                let a = j * row + i;
-                mesh.add_triangle(a, a + 1, a + row);
-                mesh.add_triangle(a + 1, a + row + 1, a + row);
-            }
-        }
-        for k in 0..=36u32 {
-            let t = k as f32 / 36.0;
-            let y = strip.min.y + t * strip.height();
-            let c = color32(to8(hsv_to_rgb([t, 1.0, 1.0])));
-            mesh.colored_vertex(pos2(strip.min.x, y), c);
-            mesh.colored_vertex(pos2(strip.max.x, y), c);
-            if k > 0 {
-                let b = (N as u32 + 1) * (N as u32 + 1) + 2 * k;
-                mesh.add_triangle(b - 2, b - 1, b);
-                mesh.add_triangle(b - 1, b + 1, b);
-            }
-        }
-        p.add(egui::Shape::mesh(mesh));
-        p.rect_stroke(sq, 0.0, Stroke::new(1.0, theme::BORDER), egui::StrokeKind::Outside);
-        p.rect_stroke(strip, 0.0, Stroke::new(1.0, theme::BORDER), egui::StrokeKind::Outside);
         let mut hsv = self.quick.hsv;
-        let r = ui.interact(sq, ui.id().with("quick_sv"), Sense::click_and_drag());
-        if r.is_pointer_button_down_on() {
-            if let Some(at) = r.interact_pointer_pos() {
-                hsv[1] = ((at.x - sq.min.x) / sq.width()).clamp(0.0, 1.0);
-                hsv[2] = 1.0 - ((at.y - sq.min.y) / sq.height()).clamp(0.0, 1.0);
-            }
-        }
-        let r = ui.interact(strip, ui.id().with("quick_hue"), Sense::click_and_drag());
-        if r.is_pointer_button_down_on() {
-            if let Some(at) = r.interact_pointer_pos() {
-                hsv[0] = ((at.y - strip.min.y) / strip.height()).clamp(0.0, 0.9999);
-            }
-        }
+        let id = ui.id().with("quick");
+        super::colour::sv_square(ui, id, &mut hsv, vec2(222.0, 150.0));
         if hsv != self.quick.hsv {
             self.quick.hsv = hsv;
             let c = hsv_to_rgb(hsv);
             self.scene.brush.color = c;
             self.quick.hsv_of = c;
         }
-        let mark = pos2(sq.min.x + s * sq.width(), sq.min.y + (1.0 - v) * sq.height());
-        p.circle_stroke(mark, 6.0, Stroke::new(2.0, Color32::BLACK));
-        p.circle_stroke(mark, 5.0, Stroke::new(1.5, Color32::WHITE));
-        let hy = strip.min.y + h * strip.height();
-        p.rect_stroke(
-            Rect::from_min_max(pos2(strip.min.x - 2.0, hy - 2.5), pos2(strip.max.x + 2.0, hy + 2.5)),
-            2.0,
-            Stroke::new(1.5, Color32::WHITE),
-            egui::StrokeKind::Middle,
-        );
         ui.add_space(8.0);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;

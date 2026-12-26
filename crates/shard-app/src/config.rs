@@ -65,6 +65,8 @@ pub struct Config {
     pub recent_projects: Vec<PathBuf>,
     /// Colours painted with lately (sRGB, most recent first).
     pub recent_colors: Vec<[u8; 3]>,
+    /// Colors the artist keeps (sRGB).
+    pub swatches: Vec<[u8; 3]>,
     /// Brush settings painted with lately: radius, hardness, flow, opacity, spacing (most recent first).
     pub recent_brushes: Vec<[f32; 5]>,
 }
@@ -109,6 +111,7 @@ impl Default for Config {
             assets_view: [1, 96, 0, 0, 1],
             recent_projects: Vec::new(),
             recent_colors: Vec::new(),
+            swatches: Vec::new(),
             recent_brushes: Vec::new(),
         }
     }
@@ -248,6 +251,10 @@ impl Config {
                 cfg.recent_colors.extend(parse_rgb(f[1]));
                 continue;
             }
+            if f.len() == 2 && f[0] == "swatch" {
+                cfg.swatches.extend(parse_rgb(f[1]));
+                continue;
+            }
             if f.len() == 2 && f[0] == "recent_brush" {
                 let v: Vec<f32> = f[1].split(',').filter_map(|x| x.trim().parse().ok()).collect();
                 if v.len() == 5 {
@@ -314,6 +321,9 @@ impl Config {
         for [r, g, b] in &self.recent_colors {
             out.push_str(&format!("recent_color	{r:02X}{g:02X}{b:02X}
 "));
+        }
+        for [r, g, b] in &self.swatches {
+            out.push_str(&format!("swatch\t{r:02X}{g:02X}{b:02X}\n"));
         }
         for v in &self.recent_brushes {
             out.push_str(&format!("recent_brush	{},{},{},{},{}

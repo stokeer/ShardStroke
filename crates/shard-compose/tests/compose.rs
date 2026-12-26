@@ -776,7 +776,7 @@ fn shelf_material_layer() {
     let doc = Document { kind: DocKind::Project, name: "t".into(), root_class: String::new(), layers: vec![layer] };
     for bit in [0u32, 7, 13, 22, 1] {
         let t = std::time::Instant::now();
-        let img = penumbra::channel_image(&g, bit);
+        let img = penumbra::channel_image(&g, bit, &shard_compose::NoMaps, &shard_compose::NoBitmaps);
         eprintln!("channel {bit}: graph {:?} in {:.0} ms", img.as_ref().map(|r| r.as_ref().map(|i| (i.w, i.n)).map_err(|e| e.clone())), t.elapsed().as_secs_f64() * 1000.0);
     }
     let t = std::time::Instant::now();
@@ -838,7 +838,7 @@ fn bitmaps_are_projected_and_a_planar_decal_keeps_what_is_under_it() {
                 projection,
                 filtering: 2,
                 uv: UvTransform::default(),
-                sources: vec![Source::Bitmap { channels: ChannelSet(1 << 7), resource: Some("halves".into()), opacity: 1.0 }],
+                sources: vec![Source::Bitmap { channels: ChannelSet(1 << 7), resource: Some("halves".into()), opacity: 1.0, space: None }],
                 projector: Some(Projector { position: [0.0; 3], euler: [0.0; 3], size: [size; 3], wrap }),
                 graph: None,
             }),
@@ -861,4 +861,88 @@ fn bitmaps_are_projected_and_a_planar_decal_keeps_what_is_under_it() {
         let row = picture(p, 1.0, 1);
         assert!(row[1] < 0.05 && row[6] > 0.95, "{p:?}: {row:?}");
     }
+}
+
+/// A flat color, stored as `Stored` says.
+struct Flat([f32; 3], shard_color::Depth);
+
+impl shard_compose::BitmapProvider for Flat {
+    fn bitmap(&self, _: &str) -> Option<std::sync::Arc<shard_compose::Image>> {
+        Some(std::sync::Arc::new(shard_compose::Image::filled(4, 4, &self.0)))
+    }
+
+    fn stored(&self, _: &str) -> shard_compose::Stored {
+        shard_compose::Stored { depth: self.1, icc: None }
+    }
+}
+
+#[test]
+fn layer_thumbnails_leave_the_working_space() {
+    use shard_color::{Engine, Manager, Settings};
+    let aces = std::sync::Arc::new(Manager::new(&Settings { engine: Engine::Ocio, config: "aces".into(), ..Default::default() }));
+    let colour = [0.02, 0.12, 0.32];
+    let doc = Document { kind: DocKind::Project, name: "t".into(), root_class: String::new(), layers: vec![fill_layer("blue", aces.enter(colour), 0, BlendMode::NORMAL, 1.0)] };
+    let opts = shard_compose::Options { colour: aces, ..Default::default() };
+    let t = shard_compose::thumbnails(&doc, 4, 4, 0, &opts);
+    let shown = t.contents[0].1.pixel(1, 1);
+    assert!(shown.iter().zip(colour).all(|(a, b)| (a - b).abs() < 1e-4), "{shown:?}");
+}
+
+#[test]
+fn bitmaps_are_read_in_their_color_space() {
+    use shard_color::{Depth, Engine, Manager, Settings};
+    let aces = std::sync::Arc::new(Manager::new(&Settings { engine: Engine::Ocio, config: "aces".into(), ..Default::default() }));
+    let show = |name: &str, space: Option<&str>, value: [f32; 3], depth: Depth, bit: u32, colour: &std::sync::Arc<Manager>| -> Vec<f32> {
+        let mut l = fill_layer("picture", [0.0; 3], bit, BlendMode::NORMAL, 1.0);
+        if let EffectKind::Fill(f) = &mut l.content[0].kind {
+            f.sources = vec![Source::Bitmap { channels: ChannelSet(1 << bit), resource: Some(format!("/{name}?version=1")), opacity: 1.0, space: space.map(str::to_string) }];
+        }
+        let doc = Document { kind: DocKind::Project, name: "t".into(), root_class: String::new(), layers: vec![l] };
+        let maps = Flat(value, depth);
+        let opts = shard_compose::Options { bitmaps: &maps, colour: colour.clone(), ..Default::default() };
+        shard_compose::compose_with(&doc, 4, 4, &[bit], &opts).channels[&bit].pixel(1, 1).to_vec()
+    };
+    let near = |a: Vec<f32>, b: &[f32]| assert!(a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-3), "{a:?} {b:?}");
+    let legacy = Manager::legacy();
+    let v = [0.5, 0.25, 0.75];
+    let decoded = v.map(shard_compose::srgb_to_linear);
+    for m in [&legacy, &aces] {
+        near(show("wood", None, v, Depth::Int8, 0, m), &decoded);
+        near(show("wood", None, v, Depth::Float, 0, m), &v);
+        near(show("wood", None, v, Depth::Int8, 22, m), &v);
+        near(show("wood", Some("normal_gl"), v, Depth::Int8, 22, m), &[0.5, 0.75, 0.75]);
+        near(show("wood", Some("data_signed"), v, Depth::Int8, 7, m), &[0.0]);
+        near(show("wood", None, v, Depth::Int8, 1, m), &[0.0]);
+        near(show("wood", Some("data"), v, Depth::Int8, 1, m), &[0.5]);
+        near(show("wood", Some("raw"), v, Depth::Int8, 1, m), &[0.5]);
+        near(show("wood", None, [1.5; 3], Depth::Float, 1, m), &[1.5]);
+        near(show("wood", Some("raw"), v, Depth::Int8, 22, m), &[0.5, 0.75, 0.75]);
+        near(show("wood", None, [0.5, 0.25, 0.1], Depth::Int8, 22, m), &[0.5, 0.25, 127.0 / 255.0]);
+        near(show("wood", None, [0.5, 0.25, 0.1], Depth::Int16, 22, m), &[0.5, 0.25, 32767.0 / 65535.0]);
+        near(show("wood", None, [1.5, -0.5, 1.5], Depth::Float, 22, m), &[1.5, -0.5, 1.0]);
+    }
+    near(show("wood", Some("raw"), v, Depth::Int8, 0, &legacy), &v);
+    near(show("wood", Some("raw"), v, Depth::Int8, 0, &aces), &aces.leave(v));
+    let deep = [0.5, 0.25, 0.1];
+    near(show("wood", Some("raw"), deep, Depth::Int8, 0, &legacy), &[0.5, 0.25, 127.0 / 255.0]);
+    near(show("wood", Some("raw"), deep, Depth::Int8, 0, &aces), &aces.leave(deep));
+    near(show("wood_ACEScg", None, v, Depth::Int8, 0, &aces), &aces.leave(v));
+}
+
+#[test]
+fn a_grey_picture_fills_the_normal_channel_as_it_is() {
+    struct Grey;
+    impl shard_compose::BitmapProvider for Grey {
+        fn bitmap(&self, _: &str) -> Option<std::sync::Arc<shard_compose::Image>> {
+            Some(std::sync::Arc::new(shard_compose::Image::filled(4, 4, &[0.25])))
+        }
+    }
+    let mut l = fill_layer("grey", [0.0; 3], 22, BlendMode::NORMAL, 1.0);
+    if let EffectKind::Fill(f) = &mut l.content[0].kind {
+        f.sources = vec![Source::Bitmap { channels: ChannelSet(1 << 22), resource: Some("/g?version=1".into()), opacity: 1.0, space: None }];
+    }
+    let doc = Document { kind: DocKind::Project, name: "t".into(), root_class: String::new(), layers: vec![l] };
+    let opts = shard_compose::Options { bitmaps: &Grey, ..Default::default() };
+    let p = shard_compose::compose_with(&doc, 4, 4, &[22], &opts).channels[&22].pixel(1, 1).to_vec();
+    assert_eq!(p, [0.25, 0.75, 0.25]);
 }

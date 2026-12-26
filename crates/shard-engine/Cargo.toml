@@ -17,11 +17,14 @@ shard-gpu = { path = "../shard-gpu" }
 shard-formats = { path = "../shard-formats" }
 shard-model = { path = "../shard-model" }
 shard-compose = { path = "../shard-compose" }
+shard-color = { path = "../shard-color" }
 glam = "0.29"
 rayon = "1"
 ab_glyph = "0.2"
 bytemuck = { version = "1", features = ["derive"] }
 png = "0.17"
+exr = "1"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "tiff", "tga", "bmp"] }
 tobj = "4"
 serde_json = { workspace = true }
 serde = { version = "1", features = ["derive"] }

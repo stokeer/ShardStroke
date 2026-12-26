@@ -1,0 +1,204 @@
+ocio_profile_version: 2.4
+
+name: ACES
+strictparsing: true
+search_path: ""
+
+roles:
+  aces_interchange: ACES - ACES2065-1
+  cie_xyz_d65_interchange: CIE XYZ (D65)
+  color_picking: Utility - sRGB - Texture
+  data: Utility - Raw
+  default: ACES - ACES2065-1
+  scene_linear: ACES - ACEScg
+  matte_paint: Utility - sRGB - Texture
+  texture_paint: ACES - ACEScct
+
+displays:
+  sRGB:
+    - !<View> {name: ACES, view_transform: ACES 1 SDR, display_colorspace: sRGB - Display}
+    - !<View> {name: ACES 2.0, view_transform: ACES 2 SDR, display_colorspace: sRGB - Display}
+    - !<View> {name: Untouched, view_transform: Untouched, display_colorspace: sRGB - Display}
+    - !<View> {name: Log, colorspace: ACES - ACEScct}
+    - !<View> {name: Raw, colorspace: Utility - Raw}
+  Display P3:
+    - !<View> {name: ACES, view_transform: ACES 1 SDR, display_colorspace: Display P3 - Display}
+    - !<View> {name: ACES 2.0, view_transform: ACES 2 SDR P3, display_colorspace: Display P3 - Display}
+    - !<View> {name: Untouched, view_transform: Untouched, display_colorspace: Display P3 - Display}
+  Rec.709:
+    - !<View> {name: ACES, view_transform: ACES 1 SDR, display_colorspace: Rec.709 - Display}
+    - !<View> {name: ACES 2.0, view_transform: ACES 2 SDR, display_colorspace: Rec.709 - Display}
+    - !<View> {name: Untouched, view_transform: Untouched, display_colorspace: Rec.709 - Display}
+  Rec.2100 PQ:
+    - !<View> {name: ACES 1000 nits, view_transform: ACES 1 HDR 1000, display_colorspace: Rec.2100 PQ - Display}
+    - !<View> {name: ACES 2.0 1000 nits, view_transform: ACES 2 HDR 1000, display_colorspace: Rec.2100 PQ - Display}
+    - !<View> {name: ACES 2.0 4000 nits, view_transform: ACES 2 HDR 4000, display_colorspace: Rec.2100 PQ - Display}
+    - !<View> {name: Untouched, view_transform: Untouched, display_colorspace: Rec.2100 PQ - Display}
+  Rec.2100 HLG:
+    - !<View> {name: ACES 1000 nits, view_transform: ACES 1 HDR 1000, display_colorspace: Rec.2100 HLG - Display}
+    - !<View> {name: ACES 2.0 1000 nits, view_transform: ACES 2 HDR 1000, display_colorspace: Rec.2100 HLG - Display}
+    - !<View> {name: Untouched, view_transform: Untouched, display_colorspace: Rec.2100 HLG - Display}
+
+default_view_transform: Untouched
+
+view_transforms:
+  - !<ViewTransform>
+    name: ACES 1 SDR
+    from_scene_reference: !<BuiltinTransform> {style: ACES-OUTPUT - ACES2065-1_to_CIE-XYZ-D65 - SDR-VIDEO_1.0}
+  - !<ViewTransform>
+    name: ACES 1 HDR 1000
+    from_scene_reference: !<BuiltinTransform> {style: ACES-OUTPUT - ACES2065-1_to_CIE-XYZ-D65 - HDR-VIDEO-1000nit-15nit-REC2020lim_1.1}
+  - !<ViewTransform>
+    name: ACES 2 SDR
+    from_scene_reference: !<BuiltinTransform> {style: ACES-OUTPUT - ACES2065-1_to_CIE-XYZ-D65 - SDR-100nit-REC709_2.0}
+  - !<ViewTransform>
+    name: ACES 2 SDR P3
+    from_scene_reference: !<BuiltinTransform> {style: ACES-OUTPUT - ACES2065-1_to_CIE-XYZ-D65 - SDR-100nit-P3-D65_2.0}
+  - !<ViewTransform>
+    name: ACES 2 HDR 1000
+    from_scene_reference: !<BuiltinTransform> {style: ACES-OUTPUT - ACES2065-1_to_CIE-XYZ-D65 - HDR-1000nit-REC2020_2.0}
+  - !<ViewTransform>
+    name: ACES 2 HDR 4000
+    from_scene_reference: !<BuiltinTransform> {style: ACES-OUTPUT - ACES2065-1_to_CIE-XYZ-D65 - HDR-4000nit-REC2020_2.0}
+  - !<ViewTransform>
+    name: Untouched
+    from_scene_reference: !<BuiltinTransform> {style: UTILITY - ACES-AP0_to_CIE-XYZ-D65_BFD}
+
+display_colorspaces:
+  - !<ColorSpace>
+    name: CIE XYZ (D65)
+    family: Display
+  - !<ColorSpace>
+    name: sRGB - Display
+    family: Display
+    from_display_reference: !<BuiltinTransform> {style: DISPLAY - CIE-XYZ-D65_to_sRGB}
+  - !<ColorSpace>
+    name: Display P3 - Display
+    family: Display
+    from_display_reference: !<BuiltinTransform> {style: DISPLAY - CIE-XYZ-D65_to_DisplayP3}
+  - !<ColorSpace>
+    name: Rec.709 - Display
+    family: Display
+    from_display_reference: !<BuiltinTransform> {style: DISPLAY - CIE-XYZ-D65_to_REC.1886-REC.709}
+  - !<ColorSpace>
+    name: Rec.2100 PQ - Display
+    family: Display
+    from_display_reference: !<BuiltinTransform> {style: DISPLAY - CIE-XYZ-D65_to_REC.2100-PQ}
+  - !<ColorSpace>
+    name: Rec.2100 HLG - Display
+    family: Display
+    from_display_reference: !<BuiltinTransform> {style: DISPLAY - CIE-XYZ-D65_to_REC.2100-HLG-1000nit}
+
+colorspaces:
+  - !<ColorSpace>
+    name: ACES - ACES2065-1
+    aliases: [ACES2065-1, lin_ap0]
+    family: ACES
+  - !<ColorSpace>
+    name: ACES - ACEScg
+    aliases: [ACEScg, lin_ap1]
+    family: ACES
+    to_scene_reference: !<BuiltinTransform> {style: ACEScg_to_ACES2065-1}
+  - !<ColorSpace>
+    name: ACES - ACEScc
+    aliases: [ACEScc]
+    family: ACES
+    to_scene_reference: !<BuiltinTransform> {style: ACEScc_to_ACES2065-1}
+  - !<ColorSpace>
+    name: ACES - ACEScct
+    aliases: [ACEScct]
+    family: ACES
+    to_scene_reference: !<BuiltinTransform> {style: ACEScct_to_ACES2065-1}
+  - !<ColorSpace>
+    name: Utility - sRGB - Texture
+    aliases: [sRGB Encoded Rec.709 (sRGB), sRGB - Texture, srgb_tx, srgb_texture]
+    family: Utility
+    to_scene_reference: !<GroupTransform>
+      children:
+        - !<ExponentWithLinearTransform> {gamma: 2.4, offset: 0.055}
+        - !<MatrixTransform> {matrix: [0.4396329819, 0.3829886982, 0.1773783199, 0, 0.08977644296, 0.8134394287, 0.09678412829, 0, 0.01754117038, 0.1115465533, 0.8709122763, 0, 0, 0, 0, 1]}
+  - !<ColorSpace>
+    name: Utility - Linear - sRGB
+    aliases: [Utility - Linear - Rec.709, Linear Rec.709 (sRGB), lin_srgb, lin_rec709]
+    family: Utility
+    to_scene_reference: !<MatrixTransform> {matrix: [0.4396329819, 0.3829886982, 0.1773783199, 0, 0.08977644296, 0.8134394287, 0.09678412829, 0, 0.01754117038, 0.1115465533, 0.8709122763, 0, 0, 0, 0, 1]}
+  - !<ColorSpace>
+    name: Utility - Gamma 1.8 - Rec.709 - Texture
+    aliases: [Gamma 1.8 Encoded Rec.709]
+    family: Utility
+    to_scene_reference: !<GroupTransform>
+      children:
+        - !<ExponentTransform> {value: 1.8}
+        - !<MatrixTransform> {matrix: [0.4396329819, 0.3829886982, 0.1773783199, 0, 0.08977644296, 0.8134394287, 0.09678412829, 0, 0.01754117038, 0.1115465533, 0.8709122763, 0, 0, 0, 0, 1]}
+  - !<ColorSpace>
+    name: Utility - Gamma 2.2 - Rec.709 - Texture
+    aliases: [Gamma 2.2 Encoded Rec.709]
+    family: Utility
+    to_scene_reference: !<GroupTransform>
+      children:
+        - !<ExponentTransform> {value: 2.2}
+        - !<MatrixTransform> {matrix: [0.4396329819, 0.3829886982, 0.1773783199, 0, 0.08977644296, 0.8134394287, 0.09678412829, 0, 0.01754117038, 0.1115465533, 0.8709122763, 0, 0, 0, 0, 1]}
+  - !<ColorSpace>
+    name: Utility - Rec.709 - Display
+    aliases: [Gamma 2.4 Encoded Rec.709]
+    family: Utility
+    to_scene_reference: !<GroupTransform>
+      children:
+        - !<ExponentTransform> {value: 2.4}
+        - !<MatrixTransform> {matrix: [0.4396329819, 0.3829886982, 0.1773783199, 0, 0.08977644296, 0.8134394287, 0.09678412829, 0, 0.01754117038, 0.1115465533, 0.8709122763, 0, 0, 0, 0, 1]}
+  - !<ColorSpace>
+    name: Utility - sRGB - Display P3
+    aliases: [sRGB Encoded P3-D65, srgb_displayp3]
+    family: Utility
+    to_scene_reference: !<GroupTransform>
+      children:
+        - !<ExponentWithLinearTransform> {gamma: 2.4, offset: 0.055}
+        - !<MatrixTransform> {matrix: [0.5189334876, 0.2862565864, 0.194809926, 0, 0.07385938305, 0.8198451639, 0.106295453, 0, -0.0003070113684, 0.04380705025, 0.9564999611, 0, 0, 0, 0, 1]}
+  - !<ColorSpace>
+    name: Utility - Gamma 2.2 - Adobe RGB
+    aliases: [Gamma 2.2 Encoded AdobeRGB]
+    family: Utility
+    to_scene_reference: !<GroupTransform>
+      children:
+        - !<ExponentTransform> {value: 2.19921875}
+        - !<MatrixTransform> {matrix: [0.6147633055, 0.2002437026, 0.1849929919, 0, 0.1255394047, 0.7735216222, 0.1009389731, 0, 0.02452879636, 0.06717154354, 0.9082996601, 0, 0, 0, 0, 1]}
+  - !<ColorSpace>
+    name: Utility - sRGB - AP1
+    aliases: [sRGB Encoded AP1, srgb_ap1]
+    family: Utility
+    to_scene_reference: !<GroupTransform>
+      children:
+        - !<ExponentWithLinearTransform> {gamma: 2.4, offset: 0.055}
+        - !<BuiltinTransform> {style: ACEScg_to_ACES2065-1}
+  - !<ColorSpace>
+    name: Utility - Linear - P3-D65
+    aliases: [Linear P3-D65, lin_p3d65]
+    family: Utility
+    to_scene_reference: !<MatrixTransform> {matrix: [0.5189334876, 0.2862565864, 0.194809926, 0, 0.07385938305, 0.8198451639, 0.106295453, 0, -0.0003070113684, 0.04380705025, 0.9564999611, 0, 0, 0, 0, 1]}
+  - !<ColorSpace>
+    name: Utility - Linear - Rec.2020
+    aliases: [Linear Rec.2020, lin_rec2020]
+    family: Utility
+    to_scene_reference: !<MatrixTransform> {matrix: [0.6790856347, 0.1577009146, 0.1632134506, 0, 0.04600200308, 0.859054673, 0.09494332392, 0, -0.0005739431876, 0.02846776841, 0.9721061748, 0, 0, 0, 0, 1]}
+  - !<ColorSpace>
+    name: Utility - Linear - Adobe RGB
+    aliases: [Linear AdobeRGB, lin_adobergb]
+    family: Utility
+    to_scene_reference: !<MatrixTransform> {matrix: [0.6147633055, 0.2002437026, 0.1849929919, 0, 0.1255394047, 0.7735216222, 0.1009389731, 0, 0.02452879636, 0.06717154354, 0.9082996601, 0, 0, 0, 0, 1]}
+  - !<ColorSpace>
+    name: Utility - Linear - RIMM ROMM (ProPhoto)
+    aliases: [lin_prophoto]
+    family: Utility
+    to_scene_reference: !<MatrixTransform> {matrix: [0.805218913, 0.1246690596, 0.07011202742, 0, -0.004326777921, 0.9217984146, 0.08252836327, 0, 0.00270671024, -0.008848874442, 1.006142164, 0, 0, 0, 0, 1]}
+  - !<ColorSpace>
+    name: Utility - Raw
+    aliases: [Raw]
+    family: Utility
+    isdata: true
+  - !<ColorSpace>
+    name: Output - sRGB
+    family: Output
+    from_scene_reference: !<GroupTransform>
+      children:
+        - !<BuiltinTransform> {style: ACES-OUTPUT - ACES2065-1_to_CIE-XYZ-D65 - SDR-VIDEO_1.0}
+        - !<BuiltinTransform> {style: DISPLAY - CIE-XYZ-D65_to_sRGB}

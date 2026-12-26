@@ -11,7 +11,9 @@ use serde_json::{json, Value};
 const INSTRUCTIONS: &str = "Drives the running ShardStroke app (material graphs of its MATERIAL mode). Start with shard_state and \
 shard_node_types; build with shard_batch (ops reference earlier results as \"$k\", the id returned by op k); check a node with \
 shard_render_node (a picture plus min / max / mean) and the whole window with shard_screenshot. Parameters take numbers, choice \
-names, colours as \"#rrggbb\" or [r,g,b] 0..1, gradients as [{pos, color}], curves as [[x,y],...]. Every edit shows in the app at once.";
+names, colours as \"#rrggbb\" or [r,g,b] 0..1, gradients as [{pos, color}], curves as [[x,y],...], pictures as a file path. Some nodes hold a graph (pixel_processor, \
+value_processor and fx_map a function, subgraph a graph): shard_enter opens it, every graph tool then works in there, shard_exit \
+goes back. Every edit shows in the app at once.";
 
 struct Tool {
     name: &'static str,
@@ -60,16 +62,17 @@ const TOOLS: &[Tool] = &[
     Tool {
         name: "shard_node_types",
         cmd: "graph.node_types",
-        desc: "Node kinds: inputs, parameters (type, default, range, choices), category. Optional category filter.",
-        schema: || obj(json!({ "category": { "type": "string" } }), &[]),
+        desc: "Node kinds: inputs, parameters (type, default, range, choices), category. Those of the graph shown, or of `scope`. Optional category filter.",
+        schema: || obj(json!({ "category": { "type": "string" }, "scope": { "type": "string", "enum": ["graph", "function"] } }), &[]),
     },
     Tool { name: "shard_graph_get", cmd: "graph.get", desc: "The graph shown: nodes (all parameter values, inputs and what feeds them, errors), links, frames.", schema: none },
     Tool { name: "shard_graph_list", cmd: "graph.list", desc: "The project's graphs and the linked layer, if any.", schema: none },
     Tool {
         name: "shard_graph_new",
         cmd: "graph.new",
-        desc: "New graph of the project, shown in MATERIAL. empty: no starter nodes.",
-        schema: || obj(json!({ "name": { "type": "string" }, "empty": { "type": "boolean" } }), &[]),
+        desc: "New graph of the project, shown in MATERIAL. template: start from a finished material (Bricks, Stone pavement, Wood planks, \
+Concrete, Rusted metal, Brushed metal, Woven fabric, Leather). empty: no starter nodes.",
+        schema: || obj(json!({ "name": { "type": "string" }, "template": { "type": "string" }, "empty": { "type": "boolean" } }), &[]),
     },
     Tool { name: "shard_graph_show", cmd: "graph.show", desc: "Show the project's graph number `index`.", schema: || obj(json!({ "index": { "type": "integer" } }), &["index"]) },
     Tool {
@@ -81,8 +84,38 @@ const TOOLS: &[Tool] = &[
     Tool {
         name: "shard_add_node",
         cmd: "graph.add_node",
-        desc: "Add a node of `kind` at (x, y) with optional parameters. Returns its id.",
-        schema: || obj(json!({ "kind": { "type": "string" }, "x": { "type": "number" }, "y": { "type": "number" }, "params": { "type": "object" } }), &["kind"]),
+        desc: "Add a node of `kind` at (x, y) with optional parameters and name. Returns its id and inputs, and whether it opens (shard_enter).",
+        schema: || obj(json!({ "kind": { "type": "string" }, "name": { "type": "string" }, "x": { "type": "number" }, "y": { "type": "number" }, "params": { "type": "object" } }), &["kind"]),
+    },
+    Tool {
+        name: "shard_enter",
+        cmd: "graph.enter",
+        desc: "Open the function or subgraph inside node `id`; returns the graph in there.",
+        schema: || obj(json!({ "id": { "type": "integer" } }), &["id"]),
+    },
+    Tool {
+        name: "shard_exit",
+        cmd: "graph.exit",
+        desc: "Back to the graph around the one shown (all: to the outermost).",
+        schema: || obj(json!({ "all": { "type": "boolean" } }), &[]),
+    },
+    Tool {
+        name: "shard_group",
+        cmd: "graph.group",
+        desc: "Put nodes in a new subgraph node; the links in and out stay.",
+        schema: || obj(json!({ "ids": { "type": "array", "items": { "type": "integer" } }, "name": { "type": "string" } }), &["ids"]),
+    },
+    Tool {
+        name: "shard_expose",
+        cmd: "graph.expose",
+        desc: "Expose parameter `param` of node `id`: inside a node, it becomes a parameter of that node (\"<id>.<param>\"); in the outermost graph, of the layer. on: false takes it back.",
+        schema: || obj(json!({ "id": { "type": "integer" }, "param": { "type": "string" }, "on": { "type": "boolean" } }), &["id", "param"]),
+    },
+    Tool {
+        name: "shard_pin",
+        cmd: "graph.pin",
+        desc: "Give node `id` an input that drives parameter `param` (the average of the picture linked). on: false removes it.",
+        schema: || obj(json!({ "id": { "type": "integer" }, "param": { "type": "string" }, "on": { "type": "boolean" } }), &["id", "param"]),
     },
     Tool {
         name: "shard_set_params",

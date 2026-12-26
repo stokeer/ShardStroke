@@ -1,0 +1,80 @@
+ocio_profile_version: 2.3
+
+name: Standard
+strictparsing: true
+search_path: ""
+
+roles:
+  color_picking: sRGB
+  data: Raw
+  default: Raw
+  scene_linear: Linear
+  matte_paint: sRGB
+  texture_paint: sRGB
+
+displays:
+  sRGB:
+    - !<View> {name: Untouched, colorspace: sRGB}
+    - !<View> {name: ACES, colorspace: ACES sRGB}
+    - !<View> {name: Raw, colorspace: Raw}
+  Display P3:
+    - !<View> {name: Untouched, colorspace: Display P3}
+  Rec.709:
+    - !<View> {name: Untouched, colorspace: Rec709}
+  Rec.2020:
+    - !<View> {name: Untouched, colorspace: Rec2020}
+
+colorspaces:
+  - !<ColorSpace>
+    name: Linear
+    aliases: [Linear sRGB, Linear Rec.709]
+    family: Standard
+  - !<ColorSpace>
+    name: sRGB
+    family: Standard
+    to_scene_reference: !<ExponentWithLinearTransform> {gamma: 2.4, offset: 0.055}
+  - !<ColorSpace>
+    name: Rec709
+    aliases: [Rec.709]
+    family: Standard
+    to_scene_reference: !<ExponentWithLinearTransform> {gamma: 2.2222222222, offset: 0.099}
+  - !<ColorSpace>
+    name: Rec2020
+    aliases: [Rec.2020]
+    family: Standard
+    to_scene_reference: !<GroupTransform>
+      children:
+        - !<ExponentWithLinearTransform> {gamma: 2.2222222222, offset: 0.0993}
+        - !<MatrixTransform> {matrix: [1.660491002, -0.5876411388, -0.07284986332, 0, -0.1245504745, 1.132899897, -0.008349422604, 0, -0.01815076335, -0.100578898, 1.118729661, 0, 0, 0, 0, 1]}
+  - !<ColorSpace>
+    name: Display P3
+    family: Standard
+    to_scene_reference: !<GroupTransform>
+      children:
+        - !<ExponentWithLinearTransform> {gamma: 2.4, offset: 0.055}
+        - !<MatrixTransform> {matrix: [1.224940176, -0.2249401763, -1.942890293e-16, 0, -0.04205695471, 1.042056955, -6.938893904e-18, 0, -0.01963755459, -0.07863604555, 1.0982736, 0, 0, 0, 0, 1]}
+  - !<ColorSpace>
+    name: Adobe RGB (1998)
+    aliases: [Adobe RGB]
+    family: Standard
+    to_scene_reference: !<GroupTransform>
+      children:
+        - !<ExponentTransform> {value: 2.19921875}
+        - !<MatrixTransform> {matrix: [1.398355744, -0.398355744, -2.081668171e-16, 0, -1.400789207e-16, 1, 0, 0, 2.428612866e-17, -0.04292898929, 1.042928989, 0, 0, 0, 0, 1]}
+  - !<ColorSpace>
+    name: ACES - ACEScg
+    aliases: [ACEScg]
+    family: Standard
+    to_scene_reference: !<MatrixTransform> {matrix: [1.705050993, -0.6217921207, -0.083258872, 0, -0.1302564175, 1.140804737, -0.01054831907, 0, -0.0240033568, -0.1289689761, 1.152972333, 0, 0, 0, 0, 1]}
+  - !<ColorSpace>
+    name: Raw
+    family: Standard
+    isdata: true
+  - !<ColorSpace>
+    name: ACES sRGB
+    family: Standard
+    from_scene_reference: !<GroupTransform>
+      children:
+        - !<MatrixTransform> {matrix: [0.4396329819, 0.3829886982, 0.1773783199, 0, 0.08977644296, 0.8134394287, 0.09678412829, 0, 0.01754117038, 0.1115465533, 0.8709122763, 0, 0, 0, 0, 1]}
+        - !<BuiltinTransform> {style: ACES-OUTPUT - ACES2065-1_to_CIE-XYZ-D65 - SDR-VIDEO_1.0}
+        - !<BuiltinTransform> {style: DISPLAY - CIE-XYZ-D65_to_sRGB}

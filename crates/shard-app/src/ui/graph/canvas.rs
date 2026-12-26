@@ -68,13 +68,30 @@ pub(super) enum Nav {
     Zoom(Pos2),
 }
 
-pub(super) fn node_size(kind: &str, compact: bool) -> egui::Vec2 {
-    if kind == "dot" {
-        DOT
-    } else if compact {
-        vec2(NODE.x, HEAD + 10.0 + 18.0 * pins(kind).0.max(1) as f32)
-    } else {
-        NODE
+/// Size of a node with `ins` inputs: tall enough for their pins.
+pub(super) fn node_size(kind: &str, ins: usize, compact: bool) -> egui::Vec2 {
+    let tall = HEAD + 10.0 + 18.0 * ins.max(1) as f32;
+    match kind {
+        "dot" => DOT,
+        _ if compact => vec2(NODE.x, tall),
+        _ => vec2(NODE.x, NODE.y.max(tall)),
+    }
+}
+
+/// What the canvas shows of a node.
+pub(super) struct Card {
+    id: u32,
+    kind: String,
+    label: String,
+    pos: [f32; 2],
+    disabled: bool,
+    ins: usize,
+    outs: usize,
+}
+
+impl Card {
+    fn new(n: &Node) -> Card {
+        Card { id: n.id, kind: n.kind.clone(), label: node_label(n), pos: n.pos, disabled: n.disabled, ins: pn::input_count(n), outs: outputs(&n.kind) }
     }
 }
 
@@ -134,19 +151,30 @@ impl Graph {
         [v.x, v.y]
     }
 
-    pub(in crate::ui) fn node_rect(&self, pos: [f32; 2], kind: &str) -> Rect {
-        Rect::from_min_size(self.to_screen(pos), node_size(kind, self.compact) * self.zoom)
+    /// Middle of a node in graph units.
+    fn middle(&self, n: &Node) -> Pos2 {
+        pos2(n.pos[0], n.pos[1]) + self.size_of(n) * 0.5
     }
 
-    pub(in crate::ui) fn port(&self, pos: [f32; 2], kind: &str, count: usize, out: bool, k: usize) -> Pos2 {
-        let r = self.node_rect(pos, kind);
-        let y = if kind == "dot" {
+    fn size_of(&self, n: &Node) -> egui::Vec2 {
+        node_size(&n.kind, pn::input_count(n), self.compact)
+    }
+
+    fn card_rect(&self, c: &Card) -> Rect {
+        Rect::from_min_size(self.to_screen(c.pos), node_size(&c.kind, c.ins, self.compact) * self.zoom)
+    }
+
+    /// Where input `k` of a node is, or its output (`None`).
+    fn port(&self, c: &Card, input: Option<usize>) -> Pos2 {
+        let r = self.card_rect(c);
+        let (k, count) = input.map_or((0, 1), |k| (k, c.ins));
+        let y = if c.kind == "dot" {
             r.center().y
         } else {
             let top = r.min.y + (HEAD + 4.0) * self.zoom;
             top + (r.max.y - top) * (k as f32 + 1.0) / (count.max(1) as f32 + 1.0)
         };
-        pos2(if out { r.max.x } else { r.min.x }, y)
+        pos2(if input.is_none() { r.max.x } else { r.min.x }, y)
     }
 
     fn zoom_at(&mut self, c: Pos2, z: f32) {
@@ -221,7 +249,7 @@ impl Graph {
             .nodes
             .iter()
             .filter(|n| ids.is_empty() || ids.contains(&n.id))
-            .map(|n| Rect::from_min_size(pos2(n.pos[0], n.pos[1]), node_size(&n.kind, self.compact)))
+            .map(|n| Rect::from_min_size(pos2(n.pos[0], n.pos[1]), self.size_of(n)))
             .reduce(|a, b| a.union(b))
     }
 }
@@ -233,8 +261,11 @@ impl AppState {
 
     pub(in crate::ui) fn add_graph_node(&mut self, kind: &str, screen: Pos2) {
         let g = self.graph.to_graph(screen);
-        let half = node_size(kind, self.graph.compact) * 0.5;
+        let half = node_size(kind, pins(kind).0, self.graph.compact) * 0.5;
         let id = self.graph.doc.add(kind, [g[0] - half.x, g[1] - half.y]);
+        if let Some(n) = self.graph.doc.node_mut(id) {
+            n.inner = pn::starting_inner(kind).map(Box::new);
+        }
         if let Some(w) = self.graph.add_wire.take() {
             let (ins, outs) = pins(kind);
             let ok = match w {
@@ -418,10 +449,12 @@ impl AppState {
 
     pub(in crate::ui) fn graph_undo(&mut self, redo: bool) {
         let g = &mut self.graph;
+        let now = g.root();
         let (from, to) = if redo { (&mut g.redo, &mut g.undo) } else { (&mut g.undo, &mut g.redo) };
         let Some(prev) = from.pop() else { return };
-        to.push(g.doc.clone());
-        g.doc = prev.clone();
+        to.push(now);
+        self.graph.set_root(prev.clone());
+        let g = &mut self.graph;
         g.last = Some((prev, 0.0));
         g.prune_selection();
         g.touch();
@@ -456,6 +489,7 @@ impl AppState {
                     let g = &mut self.graph;
                     (g.wire, g.marquee, g.cut, g.add, g.find, g.lib_drag, g.add_wire, g.frame_edit) = (None, None, None, None, None, None, None, None);
                 }
+                NamedKey::F2 if !ctrl && !alt && !shift => self.next_mark(),
                 NamedKey::Delete => self.graph_delete(false),
                 NamedKey::Backspace => self.graph_delete(true),
                 NamedKey::Space if !ctrl && !alt && !shift && !repeat => {
@@ -489,6 +523,11 @@ impl AppState {
             ('h', false, false) => self.graph_align(true),
             ('v', false, false) => self.graph_align(false),
             ('s', false, false) => self.graph_snap(),
+            ('x', false, false) => {
+                if self.graph.sel.is_some_and(|id| self.graph.doc.swap_inputs(id)) {
+                    self.graph.touch();
+                }
+            }
             // layer keys elsewhere; the reference's link modes do not apply to these graphs
             ('x' | 'g', true, _) | ('1' | '2' | '3', false, false) => {}
             _ => return false,
@@ -505,13 +544,14 @@ impl AppState {
             g.redo.clear();
             return;
         }
+        let root = g.root();
         match &g.last {
-            Some((prev, _)) if prev.id != g.doc.id => {
+            Some((prev, _)) if prev.id != root.id => {
                 g.undo.clear();
                 g.redo.clear();
-                g.last = Some((g.doc.clone(), now));
+                g.last = Some((root, now));
             }
-            Some((prev, t)) if *prev != g.doc => {
+            Some((prev, t)) if *prev != root => {
                 if now - t > 0.7 || g.undo.is_empty() {
                     g.undo.push(prev.clone());
                     if g.undo.len() > 200 {
@@ -519,10 +559,10 @@ impl AppState {
                     }
                 }
                 g.redo.clear();
-                g.last = Some((g.doc.clone(), now));
+                g.last = Some((root, now));
             }
             Some(_) => {}
-            None => g.last = Some((g.doc.clone(), now)),
+            None => g.last = Some((root, now)),
         }
     }
 
@@ -599,8 +639,8 @@ impl AppState {
             }
 
             // links, and the one under the pointer
-            let nodes: Vec<(u32, String, [f32; 2], bool)> = self.graph.doc.nodes.iter().map(|n| (n.id, n.kind.clone(), n.pos, n.disabled)).collect();
-            let place = |id: u32| nodes.iter().find(|n| n.0 == id).map(|n| (n.2, n.1.clone()));
+            let nodes: Vec<Card> = self.graph.doc.nodes.iter().map(Card::new).collect();
+            let place = |id: u32| nodes.iter().find(|n| n.id == id);
             let style = self.graph.link_style;
             let curves: Vec<(Link, Vec<Pos2>)> = self
                 .graph
@@ -608,10 +648,8 @@ impl AppState {
                 .links
                 .iter()
                 .filter_map(|l| {
-                    let (fp, fk) = place(l.from)?;
-                    let (tp, tk) = place(l.to)?;
-                    let s = self.graph.port(fp, &fk, 1, true, 0);
-                    let e = self.graph.port(tp, &tk, pins(&tk).0, false, l.input as usize);
+                    let s = self.graph.port(place(l.from)?, None);
+                    let e = self.graph.port(place(l.to)?, Some(l.input as usize));
                     Some((*l, link_path(s, e, z, style)))
                 })
                 .collect();
@@ -668,10 +706,11 @@ impl AppState {
 
             // frames, under everything else
             self.draw_frames(ui, &p, mods);
+            self.draw_marks(ui, &p);
 
             let sel_k: HashMap<u32, f32> = nodes
                 .iter()
-                .map(|(id, ..)| (*id, ui.ctx().animate_bool_with_time(ui.id().with(("gsel", *id)), self.graph.selected.contains(id), theme::anim(0.16))))
+                .map(|c| (c.id, ui.ctx().animate_bool_with_time(ui.id().with(("gsel", c.id)), self.graph.selected.contains(&c.id), theme::anim(0.16))))
                 .collect();
             for (l, b) in &curves {
                 let hot = sel_k.get(&l.from).copied().unwrap_or(0.0).max(sel_k.get(&l.to).copied().unwrap_or(0.0));
@@ -694,10 +733,9 @@ impl AppState {
             let mut quick = None;
             let mut menu_node = None;
             let text = z >= 0.45;
-            for (id, kind, pos, disabled) in &nodes {
-                let (id, pos) = (*id, *pos);
-                let (ins, outs) = pins(kind);
-                let r = self.graph.node_rect(pos, kind);
+            for card in &nodes {
+                let Card { id, ref kind, disabled, ins, outs, .. } = *card;
+                let r = self.graph.card_rect(card);
                 if !r.expand(40.0).intersects(full) {
                     continue;
                 }
@@ -753,7 +791,7 @@ impl AppState {
                     p.rect_filled(hd.shrink(1.0), top, w::mix(theme::PANEL, theme::SELECTED, s));
                     p.rect_stroke(r, cr, Stroke::new(1.0, edge), egui::StrokeKind::Inside);
                     if text {
-                        let name = label(kind).to_uppercase();
+                        let name = card.label.to_uppercase();
                         p.with_clip_rect(hd.shrink(2.0)).text(pos2(hd.min.x + 8.0 * z, hd.center().y), Align2::LEFT_CENTER, name, FontId::proportional(10.0 * z), theme::TEXT);
                         let tag = if self.graph.viewed == Some(id) { "2D" } else { "" };
                         p.text(pos2(hd.max.x - 6.0 * z, hd.center().y), Align2::RIGHT_CENTER, tag, FontId::proportional(8.0 * z), theme::accent());
@@ -775,7 +813,7 @@ impl AppState {
                             p.rect_filled(tr, 0.0, theme::WELL);
                         }
                     }
-                    if *disabled {
+                    if disabled {
                         p.rect_filled(r.shrink(1.0), cr, Color32::from_black_alpha(150));
                         if text {
                             p.text(tr.center(), Align2::CENTER_CENTER, "DISABLED", FontId::proportional(9.0 * z), theme::TEXT_DIM);
@@ -785,19 +823,19 @@ impl AppState {
 
                 // pins: drag from one to link; on a fed input a drag moves the link (Ctrl: a new link from the same
                 // source), Alt + click removes it; Alt + click on an output removes all its links
-                let names = pn::kind(kind).map(|k| k.inputs.clone()).unwrap_or_default();
+                let names = self.graph.doc.node(id).map(pn::input_names).unwrap_or_default();
                 let pin = (11.0 * z).clamp(6.0, 15.0);
                 let hit = (20.0 * z).clamp(14.0, 26.0);
                 let pin_round = if theme::radius_card() > 0 { egui::CornerRadius::same((pin * 0.5) as u8) } else { egui::CornerRadius::ZERO };
                 let show_names = text && (h > 0.0 || self.graph.wire.is_some_and(|w| matches!(w, Wire::Out(_))) && r.expand(30.0).contains(pointer.unwrap_or(Pos2::ZERO)));
                 for k in 0..ins {
-                    let c = self.graph.port(pos, kind, ins, false, k);
+                    let c = self.graph.port(card, Some(k));
                     let pr = ui.interact(Rect::from_center_size(c, vec2(hit, hit)), ui.id().with(("gin", id, k)), Sense::click_and_drag());
                     let fed = self.graph.doc.source(id, k as u8);
                     let col = if pr.hovered() { theme::accent() } else if fed.is_some() { theme::TEXT } else { theme::TEXT_DIM };
                     p.rect_filled(Rect::from_center_size(c, vec2(pin, pin)), pin_round, col);
                     p.rect_stroke(Rect::from_center_size(c, vec2(pin, pin)), pin_round, Stroke::new(1.0, theme::BG_VIEWPORT), egui::StrokeKind::Outside);
-                    let name = names.get(k).copied().unwrap_or("input");
+                    let name = names.get(k).map_or("input", |n| n.as_ref());
                     if show_names && kind != "dot" {
                         p.text(c - vec2(8.0 * z, 0.0), Align2::RIGHT_CENTER, name.to_uppercase(), FontId::proportional(8.0 * z), theme::TEXT_DIM);
                     }
@@ -819,7 +857,7 @@ impl AppState {
                     }
                 }
                 for k in 0..outs {
-                    let c = self.graph.port(pos, kind, outs, true, k);
+                    let c = self.graph.port(card, None);
                     let pr = ui.interact(Rect::from_center_size(c, vec2(hit, hit)), ui.id().with(("gout", id, k)), Sense::click_and_drag());
                     let col = if pr.hovered() { theme::accent() } else { w::mix(theme::TEXT, theme::accent(), s) };
                     p.rect_filled(Rect::from_center_size(c, vec2(pin, pin)), pin_round, col);
@@ -867,26 +905,22 @@ impl AppState {
                 let doc = &self.graph.doc;
                 let target = nodes
                     .iter()
-                    .filter(|(id, kind, ..)| {
-                        let (ins, outs) = pins(kind);
-                        match w {
-                            Wire::Out(from) => ins > 0 && *id != from && !doc.depends_on(from, *id),
-                            Wire::In(to, _) => outs > 0 && *id != to && !doc.depends_on(*id, to),
-                        }
+                    .filter(|c| match w {
+                        Wire::Out(from) => c.ins > 0 && c.id != from && !doc.depends_on(from, c.id),
+                        Wire::In(to, _) => c.outs > 0 && c.id != to && !doc.depends_on(c.id, to),
                     })
-                    .filter_map(|(id, kind, pos, _)| {
-                        let r = self.graph.node_rect(*pos, kind).expand(12.0 * z);
-                        let (ins, _) = pins(kind);
+                    .filter_map(|c| {
+                        let r = self.graph.card_rect(c).expand(12.0 * z);
                         let best = match w {
-                            Wire::Out(_) => (0..ins).map(|k| (self.graph.port(*pos, kind, ins, false, k), k as u8)).min_by(|a, b| a.0.distance(q).total_cmp(&b.0.distance(q)))?,
-                            Wire::In(..) => (self.graph.port(*pos, kind, 1, true, 0), 0),
+                            Wire::Out(_) => (0..c.ins).map(|k| (self.graph.port(c, Some(k)), k as u8)).min_by(|a, b| a.0.distance(q).total_cmp(&b.0.distance(q)))?,
+                            Wire::In(..) => (self.graph.port(c, None), 0),
                         };
-                        (r.contains(q) || best.0.distance(q) < 16.0).then_some((*id, best.1, best.0))
+                        (r.contains(q) || best.0.distance(q) < 16.0).then_some((c.id, best.1, best.0))
                     })
                     .min_by(|a, b| a.2.distance(q).total_cmp(&b.2.distance(q)));
                 let anchor = match w {
-                    Wire::Out(from) => place(from).map(|(fp, fk)| self.graph.port(fp, &fk, 1, true, 0)),
-                    Wire::In(to, k) => place(to).map(|(tp, tk)| self.graph.port(tp, &tk, pins(&tk).0, false, k as usize)),
+                    Wire::Out(from) => place(from).map(|c| self.graph.port(c, None)),
+                    Wire::In(to, k) => place(to).map(|c| self.graph.port(c, Some(k as usize))),
                 };
                 if let Some(a) = anchor {
                     let end = target.map_or(q, |t| t.2);
@@ -926,7 +960,7 @@ impl AppState {
                 p.rect_stroke(mr, 0.0, Stroke::new(1.0, theme::accent()), egui::StrokeKind::Inside);
                 if !prim_down {
                     self.graph.marquee = None;
-                    let hits: Vec<u32> = nodes.iter().filter(|(_, kind, pos, _)| self.graph.node_rect(*pos, kind).intersects(mr)).map(|n| n.0).collect();
+                    let hits: Vec<u32> = nodes.iter().filter(|c| self.graph.card_rect(c).intersects(mr)).map(|c| c.id).collect();
                     if mode == 0 {
                         self.graph.clear_selection();
                     }
@@ -993,7 +1027,7 @@ impl AppState {
             if let Some(kind) = self.graph.lib_drag.clone() {
                 if let Some(q) = pointer {
                     let gp = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("graph_lib_drag")));
-                    let gr = Rect::from_center_size(q, node_size(&kind, self.graph.compact) * z);
+                    let gr = Rect::from_center_size(q, node_size(&kind, pins(&kind).0, self.graph.compact) * z);
                     gp.rect_filled(gr, 0.0, w::mix(Color32::TRANSPARENT, theme::PANEL_ALT, 0.8));
                     gp.rect_stroke(gr, 0.0, Stroke::new(1.0, theme::accent()), egui::StrokeKind::Inside);
                     gp.text(gr.center(), Align2::CENTER_CENTER, label(&kind).to_uppercase(), FontId::proportional((10.0 * z).max(8.0)), theme::TEXT);
@@ -1111,7 +1145,7 @@ impl AppState {
                 }
                 Some(FrameAct::Select) => {
                     let area = Rect::from_min_size(pos2(fr.rect[0], fr.rect[1]), vec2(fr.rect[2], fr.rect[3]));
-                    let ids: Vec<u32> = self.graph.doc.nodes.iter().filter(|n| area.contains(pos2(n.pos[0], n.pos[1]) + node_size(&n.kind, self.graph.compact) * 0.5)).map(|n| n.id).collect();
+                    let ids: Vec<u32> = self.graph.doc.nodes.iter().filter(|n| area.contains(self.graph.middle(n))).map(|n| n.id).collect();
                     self.graph_select_many(ids);
                     self.graph.changed = false;
                 }
@@ -1130,8 +1164,7 @@ impl AppState {
                     .nodes
                     .iter()
                     .filter(|n| {
-                        let c = pos2(n.pos[0], n.pos[1]) + node_size(&n.kind, self.graph.compact) * 0.5;
-                        Rect::from_min_size(pos2(fr.rect[0], fr.rect[1]), vec2(fr.rect[2], fr.rect[3])).contains(c)
+                        Rect::from_min_size(pos2(fr.rect[0], fr.rect[1]), vec2(fr.rect[2], fr.rect[3])).contains(self.graph.middle(n))
                     })
                     .map(|n| n.id)
                     .collect();
@@ -1187,6 +1220,15 @@ impl AppState {
             self.graph_add_frame();
             ui.close_menu();
         }
+        if ui.button("Add navigation pin   F2 visits").clicked() {
+            let g = self.graph.to_graph(at);
+            self.graph.doc.marks.push(g);
+            self.graph.moved = true;
+            ui.close_menu();
+        }
+        if self.insert_graph_menu(ui, at) {
+            ui.close_menu();
+        }
         ui.separator();
         if ui.button("Select all   Ctrl+A").clicked() {
             let ids = self.graph.doc.nodes.iter().map(|n| n.id).collect();
@@ -1210,19 +1252,32 @@ impl AppState {
         let mut act = None;
         let viewed = self.graph.viewed == Some(id);
         let disabled = self.graph.doc.node(id).is_some_and(|n| n.disabled);
-        let items: [(&str, NodeAct); 9] = [
+        let inner = self.graph.doc.node(id).and_then(|n| pn::inner_scope(&n.kind));
+        if let Some(sc) = inner {
+            if ui.button(if sc == pn::Scope::Function { "Edit the function" } else { "Open the subgraph" }).clicked() {
+                act = Some(NodeAct::Open(id));
+                ui.close_menu();
+            }
+            ui.separator();
+        }
+        if self.graph.scope() == pn::Scope::Graph && ui.button("Group in a subgraph").clicked() {
+            act = Some(NodeAct::Group);
+            ui.close_menu();
+        }
+        let items: [(&str, NodeAct); 10] = [
             (if viewed { "Stop showing in 2D view" } else { "Show in 2D view" }, NodeAct::View(id)),
             (if disabled { "Enable   Shift+D" } else { "Disable   Shift+D" }, NodeAct::Disable),
             ("Duplicate   Ctrl+D", NodeAct::Duplicate(true)),
             ("Duplicate without links   Ctrl+Shift+D", NodeAct::Duplicate(false)),
             ("Copy   Ctrl+C", NodeAct::Copy),
+            ("Swap the first two links   X", NodeAct::Swap(id)),
             ("Frame around the selection", NodeAct::Frame),
             ("Align horizontally   H", NodeAct::Align(true)),
             ("Align vertically   V", NodeAct::Align(false)),
             ("Delete, keep the links   Backspace", NodeAct::Delete(true)),
         ];
         for (k, (name, a)) in items.into_iter().enumerate() {
-            if k == 2 || k == 5 || k == 8 {
+            if k == 2 || k == 5 || k == 9 {
                 ui.separator();
             }
             if ui.button(name).clicked() {
@@ -1242,6 +1297,13 @@ impl AppState {
             NodeAct::View(id) => {
                 self.graph.viewed = if self.graph.viewed == Some(id) { None } else { Some(id) };
                 self.graph.refresh = true;
+            }
+            NodeAct::Open(id) => self.open_inner_graph(id),
+            NodeAct::Group => self.group_selection(),
+            NodeAct::Swap(id) => {
+                if self.graph.doc.swap_inputs(id) {
+                    self.graph.touch();
+                }
             }
             NodeAct::Disable => self.graph_toggle_disabled(),
             NodeAct::Duplicate(links) => self.graph_duplicate(links),
@@ -1266,7 +1328,7 @@ impl AppState {
             .doc
             .nodes
             .iter()
-            .map(|n| (n.id, label(&n.kind)))
+            .map(|n| (n.id, node_label(n)))
             .filter(|(_, l)| needle.split_whitespace().all(|t| l.to_lowercase().contains(t)))
             .collect();
         let (up, down, enter, esc) = ctx.input(|i| (i.key_pressed(egui::Key::ArrowUp), i.key_pressed(egui::Key::ArrowDown), i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
@@ -1306,7 +1368,7 @@ impl AppState {
         if let Some((id, _)) = go.and_then(|k| hits.get(k)) {
             self.graph.select_only(*id);
             if let Some(n) = self.graph.doc.node(*id) {
-                let c = pos2(n.pos[0], n.pos[1]) + node_size(&n.kind, self.graph.compact) * 0.5;
+                let c = self.graph.middle(n);
                 self.graph.pan = free.center() - self.graph.origin - c.to_vec2() * self.graph.zoom;
             }
             self.graph.find = None;
@@ -1330,6 +1392,9 @@ enum FrameAct {
 #[derive(Clone, Copy)]
 pub(super) enum NodeAct {
     View(u32),
+    Open(u32),
+    Group,
+    Swap(u32),
     Disable,
     Duplicate(bool),
     Copy,

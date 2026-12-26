@@ -6,6 +6,7 @@ license.workspace = true
 description = "CPU reference compositor for the ShardStroke layer model (per-channel blending, masks, uniform fills)"
 
 [dependencies]
+shard-color = { path = "../shard-color" }
 shard-formats = { path = "../shard-formats" }
 shard-model = { path = "../shard-model" }
 rayon = "1"

@@ -533,6 +533,7 @@ fn run_shot(args: &Args) -> Result<(), String> {
         r.post.bloom_threshold = f.get(1).copied().unwrap_or(1.5);
     }
     r.emissive_intensity = st.emissive_intensity;
+    r.set_display(&st.colours());
     r.ao_intensity = st.ao_intensity;
     r.loading_mask = st.loading_sets();
     r.hidden = st.scene.hidden_sets;
@@ -1152,7 +1153,8 @@ impl App {
         let Some(g) = &mut self.gfx else { return };
         // SHARD_TRACE_FRAMES=ms: report every frame of the UI thread that takes longer than that, by part
         let frame_t0 = std::time::Instant::now();
-        let raw = g.egui_state.take_egui_input(&g.window);
+        let mut raw = g.egui_state.take_egui_input(&g.window);
+        raw.events.extend(self.st.take_pointer());
         let mut out = g.gui.ctx.run(raw, |c| self.st.draw(c));
         let t_draw = frame_t0.elapsed();
         // SHARD_TRACE_REPAINT=1: who asked for the next frame
@@ -1239,6 +1241,7 @@ impl App {
                 // the scene is the background of the program: it fills the window, egui is laid over it
                 g.renderer.post = self.st.post;
                 g.renderer.emissive_intensity = self.st.emissive_intensity;
+                g.renderer.set_display(&self.st.colours());
                 g.renderer.ao_intensity = self.st.ao_intensity;
                 g.renderer.loading_mask = self.st.loading_sets();
                 g.renderer.hidden = self.st.scene.hidden_sets;

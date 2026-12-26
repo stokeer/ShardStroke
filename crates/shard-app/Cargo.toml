@@ -9,6 +9,7 @@ description = "ShardStroke desktop app (wgpu viewport + texture-space painting)"
 shard-formats = { path = "../shard-formats" }
 shard-model = { path = "../shard-model" }
 shard-compose = { path = "../shard-compose" }
+shard-color = { path = "../shard-color" }
 shard-engine = { path = "../shard-engine" }
 wgpu = "24"
 winit = "0.30"

@@ -19,6 +19,7 @@ pub mod native;
 pub mod penumbra;
 pub use procedural::{is_3d, projector_rotation, MeshMap, MeshMaps, NoMaps, render_size, Surface, ProjSpec, UvXform, project_sample};
 
+use shard_color::{Depth, Manager};
 use shard_model::*;
 
 /// Float image with `n` interleaved components per pixel.
@@ -78,6 +79,9 @@ pub fn default_value(bit: u32) -> Vec<f32> {
 /// Blend a single component: `b` = backdrop, `s` = source. Returns the blended value
 /// (before opacity interpolation). Implemented: the common separable modes.
 pub fn blend(mode: BlendMode, b: f32, s: f32) -> f32 {
+    if mode == BlendMode::OPEN_ADD {
+        return b + s;
+    }
     match mode.name() {
         "Normal" | "Replace" | "Passthrough" => s,
         "Multiply" => b * s,
@@ -302,10 +306,38 @@ pub trait StrokeRaster: Sync {
 pub trait BitmapProvider: Sync {
     fn bitmap(&self, resource: &str) -> Option<Arc<Image>>;
 
-    /// Are the values of this bitmap sRGB-encoded when it fills a colour channel? (Known after `bitmap`.)
-    fn colour_encoded(&self, _resource: &str) -> bool {
-        false
+    /// How the picture is stored: its depth and ICC profile say what color space it is in. (Known after `bitmap`.)
+    fn stored(&self, _resource: &str) -> Stored {
+        Stored::default()
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct Stored {
+    pub depth: Depth,
+    pub icc: Option<Arc<Vec<u8>>>,
+}
+
+impl Default for Stored {
+    fn default() -> Self {
+        Stored { depth: Depth::Int8, icc: None }
+    }
+}
+
+/// The name of a resource as its author wrote it: what color space detection reads.
+pub fn resource_name(resource: &str) -> &str {
+    let base = resource.split('?').next().unwrap_or(resource);
+    base.rsplit(['/', '\\']).next().unwrap_or(base)
+}
+
+/// Channels that hold -1..1.
+pub fn is_signed(bit: u32) -> bool {
+    matches!(bit, 1 | 5)
+}
+
+/// Channels whose values are colors, held in the project's working space.
+pub fn is_colour(bit: u32) -> bool {
+    matches!(bit, 0 | 4 | 45 | 41 | 30 | 47 | 48)
 }
 
 pub struct NoBitmaps;
@@ -328,18 +360,11 @@ pub struct Options<'a> {
     pub skip_unsupported: bool,
     /// Evaluate known procedurals/filters with approximations instead of reporting them unsupported.
     pub allow_approx: bool,
-    /// The project works in ACEScg (`colorManagementWorkflow` OCIO with the ACES config): uniform colours are
-    /// ACEScg, sRGB inputs (bitmaps, graph outputs) are brought into it, the stack is blended there and the colour
-    /// channels leave in linear sRGB like the rest of ShardStroke (a test tank: +26 base colour MAE read as linear sRGB).
-    pub aces_working: bool,
+    /// The color management of the project: uniform colours are in its working space, bitmaps and graph outputs are
+    /// brought into it, the stack is blended there and the colour channels leave in linear sRGB like the rest of
+    /// ShardStroke (a test tank in ACEScg: +26 base colour MAE read as linear sRGB).
+    pub colour: Arc<Manager>,
 }
-
-/// Linear sRGB (D65) -> ACEScg (AP1, D60), Bradford adaptation (the OCIO ACES 1.2 config).
-pub const SRGB_TO_ACESCG: [[f32; 3]; 3] =
-    [[0.613_097_4, 0.339_523_1, 0.047_379_5], [0.070_193_7, 0.916_353_9, 0.013_452_4], [0.020_615_6, 0.109_569_8, 0.869_814_6]];
-/// ACEScg -> linear sRGB.
-pub const ACESCG_TO_SRGB: [[f32; 3]; 3] =
-    [[1.705_051, -0.621_792_1, -0.083_258_9], [-0.130_256_4, 1.140_804_8, -0.010_548_3], [-0.024_003_4, -0.128_968_9, 1.152_972_3]];
 
 /// Apply a colour matrix to the first three components of every pixel of `img` (n >= 3).
 pub fn convert_colour(img: &mut Image, m: &[[f32; 3]; 3]) {
@@ -497,7 +522,7 @@ fn effects_read_stack(es: &[Effect]) -> bool {
 
 impl Default for Options<'static> {
     fn default() -> Self {
-        Options { gpu: None, bitmaps: &NoBitmaps, maps: &NoMaps, strokes: None, skip_unsupported: false, allow_approx: false, aces_working: false }
+        Options { gpu: None, bitmaps: &NoBitmaps, maps: &NoMaps, strokes: None, skip_unsupported: false, allow_approx: false, colour: Manager::legacy() }
     }
 }
 
@@ -630,10 +655,10 @@ pub fn compose_with(doc: &Document, w: u32, h: u32, channel_bits: &[u32], opts: 
     out
 }
 
-/// A colour channel composed in ACEScg goes back to linear sRGB.
+/// A colour channel composed in the working space goes back to linear sRGB.
 fn leave_working_space(acc: &mut Image, bit: u32, opts: &Options) {
-    if opts.aces_working && matches!(bit, 0 | 4) {
-        convert_colour(acc, &ACESCG_TO_SRGB);
+    if let Some(m) = opts.colour.from_working().filter(|_| is_colour(bit)) {
+        convert_colour(acc, m);
     }
 }
 
@@ -1118,7 +1143,7 @@ pub fn thumbnails(doc: &Document, w: u32, h: u32, bit: u32, opts: &Options) -> T
             path.push(i);
             if l.kind != LayerKind::Group && effects_have_fill(&l.content) {
                 if let Some((content, _)) = content_value(l, bit, n, base, ctx) {
-                    let img = match content {
+                    let mut img = match content {
                         Content::Map(img) | Content::Covered(img, _) => img,
                         Content::Const(v) => {
                             let mut data = Vec::with_capacity(npx * v.len());
@@ -1128,6 +1153,7 @@ pub fn thumbnails(doc: &Document, w: u32, h: u32, bit: u32, opts: &Options) -> T
                             Image { w: ctx.w, h: ctx.h, n: v.len(), data }
                         }
                     };
+                    leave_working_space(&mut img, bit, ctx.opts);
                     out.contents.push((path.clone(), img));
                 }
             }
@@ -1151,6 +1177,13 @@ pub fn thumbnails(doc: &Document, w: u32, h: u32, bit: u32, opts: &Options) -> T
 }
 
 fn blend_for(layer_blend: &[ChannelBlend], bit: u32, is_group: bool) -> (BlendMode, f32) {
+    match listed_blend(layer_blend, bit, is_group) {
+        (BlendMode::LINEAR_DODGE, op) if is_signed(bit) => (BlendMode::OPEN_ADD, op),
+        found => found,
+    }
+}
+
+fn listed_blend(layer_blend: &[ChannelBlend], bit: u32, is_group: bool) -> (BlendMode, f32) {
     for b in layer_blend {
         if b.channels.contains(bit) {
             return (b.mode, b.opacity);
@@ -1165,7 +1198,7 @@ fn blend_for(layer_blend: &[ChannelBlend], bit: u32, is_group: bool) -> (BlendMo
     // nothing for it): read as Normal, a test pistol's grip fill -- a fill of every channel with height 0 -- wiped
     // the engravings of the grip and slide under it. SHARD_HEIGHT_DEFAULT_NORMAL=1 restores the old reading.
     if bit == 1 && std::env::var_os("SHARD_HEIGHT_DEFAULT_NORMAL").is_none() {
-        return (BlendMode(10), 1.0); // LinearDodge
+        return (BlendMode::LINEAR_DODGE, 1.0);
     }
     let mode_knob = std::env::var("SHARD_GROUP_DEFAULT").ok();
     let group_default = if is_group
@@ -1390,7 +1423,7 @@ fn top_level_base(ctx: &Ctx, bit: u32, acc: &Image) -> Option<(u64, bool)> {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     (0xC4EC_0002u32, maps, strokes, ctx.w, ctx.h, bit, ctx.opts.allow_approx, ctx.opts.skip_unsupported, acc.n).hash(&mut h);
     // what changes the result besides the layers: the working space, the diagnostic that hides layers by name
-    (ctx.opts.aces_working, std::env::var("SHARD_HIDE_LAYER").unwrap_or_default()).hash(&mut h);
+    (ctx.opts.colour.key(), std::env::var("SHARD_HIDE_LAYER").unwrap_or_default()).hash(&mut h);
     Some((h.finish(), true))
 }
 
@@ -1726,7 +1759,8 @@ fn lay(img: &Image, f: &Fill, n: usize, ctx: &Ctx) -> Image {
     Image { w, h, n, data }
 }
 
-fn bitmap_map(f: &Fill, resource: &str, n: usize, name: &str, ctx: &mut Ctx) -> Option<Image> {
+/// `space`: the color space chosen for the bitmap. `bit`: the channel it fills ([`MASK_ANCHOR`] for a mask).
+fn bitmap_map(f: &Fill, resource: &str, space: Option<&str>, bit: u32, n: usize, name: &str, ctx: &mut Ctx) -> Option<Image> {
     if !can_lay(f) {
         ctx.notes.push(format!("bitmap with {:?} projection on '{name}'", f.projection));
         return None;
@@ -1736,22 +1770,44 @@ fn bitmap_map(f: &Fill, resource: &str, n: usize, name: &str, ctx: &mut Ctx) -> 
         return None;
     };
     let mut out = lay(&img, f, n, ctx);
-    // a bitmap filling a colour channel whose values are sRGB-encoded (see `colour_encoded`) is decoded to linear
-    // (SHARD_BITMAP_COLOUR_SRGB=all|none forces it for every bitmap / none)
-    let decode = match std::env::var("SHARD_BITMAP_COLOUR_SRGB").ok().as_deref() {
-        Some("all") => true,
-        Some("none") => false,
-        _ => ctx.opts.bitmaps.colour_encoded(resource),
-    };
-    if n >= 3 && decode {
-        for v in out.data.iter_mut() {
-            *v = srgb_to_linear(v.clamp(0.0, 1.0));
-        }
+    let stored = ctx.opts.bitmaps.stored(resource);
+    let raw = space == Some(shard_color::choice::RAW);
+    // a grey picture is no vector: its value goes to the three components as it is
+    let space = if bit == 22 && img.n == 1 { Some(shard_color::choice::RAW) } else { space };
+    if n >= 3 && img.n >= 3 && (bit == 22 || raw && ctx.opts.colour.settings.engine == shard_color::Engine::Legacy) {
+        unpacked_normal(&mut out, stored.depth);
     }
-    if ctx.opts.aces_working {
-        convert_colour(&mut out, &SRGB_TO_ACESCG);
+    if is_colour(bit) && n >= 3 {
+        ctx.opts.colour.picture(space, resource_name(resource), stored.depth, stored.icc.as_ref().map(|i| &i[..])).apply(&mut out.data, n);
+    } else {
+        data_space(&mut out, space, bit);
     }
     Some(out)
+}
+
+/// The reference software reads a normal picture, and without OpenColorIO any picture taken as raw values, as a vector
+/// that never points into the surface (measured: blue stops at 127/255 in 8 bits, 32767/65535 in 16, 0.5..1 in float).
+fn unpacked_normal(img: &mut Image, depth: shard_color::Depth) {
+    let (low, high) = match depth {
+        shard_color::Depth::Int8 => (127.0 / 255.0, 1.0),
+        shard_color::Depth::Int16 => (32767.0 / 65535.0, 1.0),
+        shard_color::Depth::Float => (0.5, 1.0),
+    };
+    let n = img.n;
+    img.data.chunks_exact_mut(n).for_each(|p| p[2] = p[2].clamp(low, high));
+}
+
+/// What a color space choice does to values that are not colors.
+fn data_space(img: &mut Image, space: Option<&str>, bit: u32) {
+    match space {
+        Some(shard_color::choice::DATA_SIGNED) if !is_signed(bit) => img.data.iter_mut().for_each(|v| *v = *v * 2.0 - 1.0),
+        // the channel holds green down
+        Some(shard_color::choice::NORMAL_GL | shard_color::choice::RAW) if bit == 22 && img.n >= 3 => {
+            let n = img.n;
+            img.data.chunks_exact_mut(n).for_each(|p| p[1] = 1.0 - p[1]);
+        }
+        _ => {}
+    }
 }
 
 /// Channel `bit` of a procedural layer: its graph's output, laid on the texture through the fill's UV transform
@@ -1762,7 +1818,7 @@ fn penumbra_map(f: &Fill, bit: u32, n: usize, name: &str, ctx: &mut Ctx) -> Opti
         return None;
     }
     let g = f.graph.as_ref()?;
-    let img = match penumbra::channel_image(g, bit)? {
+    let img = match penumbra::channel_image(g, bit, ctx.opts.maps, ctx.opts.bitmaps)? {
         Ok(img) => img,
         Err(e) => {
             ctx.notes.push(format!("graph of '{name}': {e}"));
@@ -1770,12 +1826,9 @@ fn penumbra_map(f: &Fill, bit: u32, n: usize, name: &str, ctx: &mut Ctx) -> Opti
         }
     };
     let mut out = lay(&img, f, n, ctx);
-    let w = ctx.w;
-    if bit == 0 && n >= 3 {
-        procedural::par_rows(&mut out.data, w as usize * n, |_, row| row.iter_mut().for_each(|v| *v = srgb_to_linear(v.clamp(0.0, 1.0))));
-        if ctx.opts.aces_working {
-            convert_colour(&mut out, &SRGB_TO_ACESCG);
-        }
+    if is_colour(bit) && n >= 3 {
+        out.data.iter_mut().for_each(|v| *v = v.clamp(0.0, 1.0));
+        ctx.opts.colour.decode(shard_color::choice::SRGB).apply(&mut out.data, n);
     }
     Some(out)
 }
@@ -2106,8 +2159,8 @@ fn mask_effects(effects: &[Effect], mut v: Scalar, l: &Layer, ctx: &mut Ctx, npx
                             let v = if std::env::var_os("SHARD_MASK_UNIFORM_SRGB").is_some() { linear_to_srgb(c[0]) } else { c[0] };
                             src = Some((Scalar::Const(v), *opacity))
                         }
-                        Source::Bitmap { resource: Some(r), opacity, .. } => {
-                            if let Some(img) = bitmap_map(f, r, 1, &l.name, ctx) {
+                        Source::Bitmap { resource: Some(r), opacity, space, .. } => {
+                            if let Some(img) = bitmap_map(f, r, space.as_deref(), MASK_ANCHOR, 1, &l.name, ctx) {
                                 src = Some((Scalar::Map(img.data), *opacity));
                             }
                         }
@@ -2577,7 +2630,7 @@ fn rendered_content(
     spec: &procedural::ProjSpec,
 ) -> Option<Image> {
     let trace = std::env::var_os("SHARD_TRACE_RENDER").is_some();
-    let Some(output) = procedural_output_for(p, bit) else {
+    let Some((output, space)) = procedural_output_for(p, bit) else {
         if trace {
             eprintln!("[render] {}: no output for channel {bit}", p.graph_name().unwrap_or("?"));
         }
@@ -2627,7 +2680,7 @@ fn rendered_content(
     let linear_graph = std::env::var("SHARD_PROC_LINEAR")
         .is_ok_and(|v| v.split(',').any(|n| n == "*" || Some(n) == p.graph_name()))
         || (!colour_output && std::env::var("SHARD_PROC_SRGB_ALL").is_ok_and(|v| v == "0"));
-    let colour = matches!(bit, 0 | 4) && !linear_graph;
+    let colour = is_colour(bit) && n >= 3 && !linear_graph;
     let surface = if (spec.projector.is_some()
         && procedural::is_3d(spec.kind)
         && std::env::var_os("SHARD_NO_PROJECTOR").is_none())
@@ -2668,23 +2721,22 @@ fn rendered_content(
                     }
                 }
             }
-            if colour {
-                for o in out.iter_mut() {
-                    *o = srgb_to_linear(o.clamp(0.0, 1.0));
-                }
-            }
         }
     });
     let mut img = Image { w: ctx.w, h: ctx.h, n, data };
-    if colour && ctx.opts.aces_working {
-        convert_colour(&mut img, &SRGB_TO_ACESCG);
+    if colour {
+        let space = space.map_or_else(|| ctx.opts.colour.procedural_space(), str::to_string);
+        img.data.iter_mut().for_each(|v| *v = v.clamp(0.0, 1.0));
+        ctx.opts.colour.decode(&space).apply(&mut img.data, n);
+    } else {
+        data_space(&mut img, space, bit);
     }
     Some(img)
 }
 
 /// Identifier of the graph output that feeds channel `bit` (a material graph has one per channel).
-fn procedural_output_for(p: &shard_model::Procedural, bit: u32) -> Option<&str> {
-    p.outputs.iter().find(|o| o.channels.contains(bit)).map(|o| o.id.as_str())
+fn procedural_output_for(p: &shard_model::Procedural, bit: u32) -> Option<(&str, Option<&str>)> {
+    p.outputs.iter().find(|o| o.channels.contains(bit)).map(|o| (o.id.as_str(), o.space.as_deref().filter(|s| !s.is_empty())))
 }
 
 /// What the layer content writes to channel `bit` (None = channel untouched) and its opacity.
@@ -2733,8 +2785,8 @@ fn content_value(l: &Layer, bit: u32, n: usize, acc: &Image, ctx: &mut Ctx) -> O
                                     *result = Some((Content::Const(v), *opacity));
                                 }
                             }
-                            Source::Bitmap { channels, resource: Some(r), opacity } if channels.contains(bit) => {
-                                if let Some(img) = bitmap_map(f, r, n, name, ctx) {
+                            Source::Bitmap { channels, resource: Some(r), opacity, space } if channels.contains(bit) => {
+                                if let Some(img) = bitmap_map(f, r, space.as_deref(), bit, n, name, ctx) {
                                     *result = Some((Content::Map(img), *opacity));
                                 }
                             }
@@ -2794,7 +2846,7 @@ fn content_value(l: &Layer, bit: u32, n: usize, acc: &Image, ctx: &mut Ctx) -> O
                                 }
                                 if !done && ctx.opts.allow_approx {
                                     let g = procedural_output_for(procedural, bit)
-                                        .and_then(|o| procedural::generate_output(procedural, o, n));
+                                        .and_then(|(o, _)| procedural::generate_output(procedural, o, n));
                                     if let Some(g) = g {
                                         ctx.approx.push(format!("content {}", g.note));
                                         *result = Some((Content::Const(g.values), *opacity));
@@ -2829,12 +2881,20 @@ fn content_value(l: &Layer, bit: u32, n: usize, acc: &Image, ctx: &mut Ctx) -> O
                             _ => {}
                         }
                         let picture = match s {
-                            Source::Bitmap { .. } => true,
-                            Source::Procedural { procedural, .. } => !penumbra::is_graph_source(procedural) && !native::is_native(procedural),
+                            Source::Bitmap { space, resource, .. } => match space.as_deref() {
+                                Some(shard_color::choice::DATA | shard_color::choice::RAW) => false,
+                                Some(_) => true,
+                                None => resource.as_deref().is_none_or(|r| ctx.opts.bitmaps.stored(r).depth != shard_color::Depth::Float),
+                            },
+                            Source::Procedural { procedural, .. } => {
+                                let data = procedural_output_for(procedural, bit).is_some_and(|o| o.1 == Some(shard_color::choice::DATA));
+                                !data && !penumbra::is_graph_source(procedural) && !native::is_native(procedural)
+                            }
                             _ => false,
                         };
-                        // Height is signed: a 0..1 picture spans -1..1 in it (0.5 = no relief)
-                        if picture && matches!(bit, 1 | 5) {
+                        // Height is signed: a 0..1 picture spans -1..1 in it (0.5 = no relief), unless it holds floats or is
+                        // said to hold plain data
+                        if picture && is_signed(bit) {
                             match result.as_mut() {
                                 Some((Content::Const(v), _)) => v.iter_mut().for_each(|x| *x = 2.0 * *x - 1.0),
                                 Some((Content::Map(i) | Content::Covered(i, _), _)) => i.data.iter_mut().for_each(|x| *x = 2.0 * *x - 1.0),
@@ -2953,7 +3013,7 @@ fn content_value(l: &Layer, bit: u32, n: usize, acc: &Image, ctx: &mut Ctx) -> O
                     if !native && std::env::var_os("SHARD_NO_ORACLE").is_none() {
                         // a filter writes the graph output that belongs to this channel (finish_rough has
                         // normal / roughness / glossiness outputs); one that has none does not touch it
-                        let out_id = procedural_output_for(p, bit);
+                        let out_id = procedural_output_for(p, bit).map(|o| o.0);
                         let skip = out_id.is_none() && p.outputs.len() > 1;
                         if std::env::var_os("SHARD_TRACE_RENDER").is_some() && bit == 0 {
                             eprintln!(
@@ -3365,7 +3425,7 @@ fn content_key(l: &Layer, bit: u32, n: usize, ctx: &Ctx, filter_layer: bool) -> 
     let strokes = ctx.opts.strokes.and_then(|s| s.cache_token()).unwrap_or(0);
     let mut h = std::collections::hash_map::DefaultHasher::new();
     (0xC047_E701u32, debug_hash(&l.content), &l.name, bit, n, ctx.w, ctx.h, maps, strokes).hash(&mut h);
-    (ctx.opts.allow_approx, ctx.opts.skip_unsupported, ctx.opts.aces_working, std::env::var_os("SHARD_NO_ORACLE").is_some()).hash(&mut h);
+    (ctx.opts.allow_approx, ctx.opts.skip_unsupported, ctx.opts.colour.key(), std::env::var_os("SHARD_NO_ORACLE").is_some()).hash(&mut h);
     // `reference` sources read anchor points written lower in the stack
     let mut refs = Vec::new();
     effect_refs(&l.content, &mut refs);

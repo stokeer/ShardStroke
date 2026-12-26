@@ -18,11 +18,11 @@ fn q(v: f32) -> u8 {
 
 /// Export one texture set (BCR / NMO, TGA); returns the written files.
 pub fn export_set(st: &AppState, set: usize, dir: &Path, res: u32) -> Result<Vec<PathBuf>, String> {
-    export_arma(st, set, dir, res, FileType::Tga, BitDepth::B8)
+    export_arma(st, set, dir, res, &ExportOptions::default())
 }
 
 /// The Arma Reforger pictures of one set, written as `file_type`.
-fn export_arma(st: &AppState, set: usize, dir: &Path, res: u32, file_type: FileType, depth: BitDepth) -> Result<Vec<PathBuf>, String> {
+fn export_arma(st: &AppState, set: usize, dir: &Path, res: u32, opts: &ExportOptions) -> Result<Vec<PathBuf>, String> {
     let name = st.stacks.get(set).map(|s| s.name.clone()).ok_or("no such texture set")?;
     let mesh = &st.scene.mesh;
     let (w, h) = (res, res);
@@ -34,26 +34,25 @@ fn export_arma(st: &AppState, set: usize, dir: &Path, res: u32, file_type: FileT
     let cov = coverage(mesh, set, w, h);
 
     // ---- BCR
-    let mut bcr = vec![0u8; (w * h * 4) as usize];
+    let target = Target::of(st, opts);
+    let mut bcr = vec![0f32; (w * h * 4) as usize];
     for i in 0..(w * h) as usize {
-        let mut rgb = [
-            q(shard_compose::linear_to_srgb(base.data[i * base.n])),
-            q(shard_compose::linear_to_srgb(base.data[i * base.n + 1.min(base.n - 1)])),
-            q(shard_compose::linear_to_srgb(base.data[i * base.n + 2.min(base.n - 1)])),
-        ];
+        let mut linear = [0, 1, 2].map(|c: usize| base.data[i * base.n + c.min(base.n - 1)]);
         if let Some((ov, ow, oh)) = overlay {
             let (x, y) = ((i as u32 % w) as u64 * ow as u64 / w as u64, (i as u32 / w) as u64 * oh as u64 / h as u64);
             let j = ((y * ow as u64 + x) * 4) as usize;
             let a = ov[j + 3] as f32 / 255.0;
             if a > 0.0 {
                 for c in 0..3 {
-                    rgb[c] = (rgb[c] as f32 + (ov[j + c] as f32 - rgb[c] as f32) * a + 0.5) as u8;
+                    let below = shard_compose::linear_to_srgb(linear[c]);
+                    linear[c] = shard_compose::srgb_to_linear(below + (ov[j + c] as f32 / 255.0 - below) * a);
                 }
             }
         }
-        bcr[i * 4..i * 4 + 4].copy_from_slice(&[rgb[0], rgb[1], rgb[2], q(rough.data[i])]);
+        bcr[i * 4..i * 4 + 4].copy_from_slice(&[linear[0], linear[1], linear[2], rough.data[i]]);
     }
-    dilate(&mut bcr, &cov, w, h, 192);
+    target.encode.apply(&mut bcr, 4);
+    dilate_f32(&mut bcr, 4, &cov, w, h, 192);
 
     // ---- NMO
     let nrm = st.bake_image(set, Bake::NormalBase);
@@ -98,9 +97,9 @@ fn export_arma(st: &AppState, set: usize, dir: &Path, res: u32, file_type: FileT
 
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let as_f32 = |px: &[u8]| px.iter().map(|v| *v as f32 / 255.0).collect::<Vec<f32>>();
-    // BCR keeps sRGB colour in RGB (linear in float files); NMO is data
-    let f1 = save_image(&dir.join(format!("{name}_BCR")), w, h, &as_f32(&bcr), Layout::Rgba, [true, true, true, false], file_type, depth)?;
-    let f2 = save_image(&dir.join(format!("{name}_NMO")), w, h, &as_f32(&nmo), Layout::Rgba, [false; 4], file_type, depth)?;
+    // BCR holds colour in RGB; NMO is data
+    let f1 = save_image(&dir.join(target.name(&format!("{name}_BCR"))), w, h, &bcr, Layout::Rgba, Some(&target.tag), opts.file_type, opts.depth)?;
+    let f2 = save_image(&dir.join(format!("{name}_NMO")), w, h, &as_f32(&nmo), Layout::Rgba, None, opts.file_type, opts.depth)?;
     Ok(vec![f1, f2])
 }
 
@@ -109,7 +108,7 @@ fn export_arma(st: &AppState, set: usize, dir: &Path, res: u32, file_type: FileT
 /// Where an output channel takes its value from.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Src {
-    /// Base colour component (sRGB-encoded) 0..2.
+    /// Base colour component 0..2, in the export color space.
     Base(usize),
     Roughness,
     /// 1 - roughness.
@@ -120,7 +119,7 @@ pub enum Src {
     AmbientOcclusion,
     /// Height, 0.5 = no height (Painter's export: 0.5 + h / 2).
     Height,
-    /// Emissive component (sRGB-encoded) 0..2.
+    /// Emissive component 0..2, in the export color space.
     Emissive(usize),
     One,
     Zero,
@@ -282,8 +281,12 @@ impl BitDepth {
         }
     }
 
-    fn float(self) -> bool {
-        matches!(self, BitDepth::F16 | BitDepth::F32)
+    pub fn colour_depth(self) -> shard_color::Depth {
+        match self {
+            BitDepth::B8 => shard_color::Depth::Int8,
+            BitDepth::B16 => shard_color::Depth::Int16,
+            _ => shard_color::Depth::Float,
+        }
     }
 }
 
@@ -295,20 +298,54 @@ pub enum Layout {
     Rgba,
 }
 
-/// Write `data` (RGBA floats 0..1, `w x h`) to `base` + the format's extension, with `layout`'s channels.
-/// Channels flagged in `srgb` hold sRGB-encoded colour: kept in integer files, made linear in float ones
-/// (Painter's convention for EXR / 32-bit). Returns the path written.
+/// What a picture file says about its colours.
+#[derive(Clone, Default)]
+pub struct ColourTag {
+    pub icc: Option<Vec<u8>>,
+    /// Red, green, blue and white `xy` of a linear space (EXR).
+    pub primaries: Option<[[f32; 2]; 4]>,
+}
+
+/// The color space the colours of an export are written in.
+struct Target {
+    encode: std::sync::Arc<shard_color::Transform>,
+    tag: ColourTag,
+    suffix: String,
+}
+
+impl Target {
+    fn of(st: &AppState, opts: &ExportOptions) -> Target {
+        let m = st.colours();
+        let space = opts.space.clone().unwrap_or_else(|| m.export_space(opts.depth.colour_depth()));
+        let embed = m.settings.embed_on_export;
+        // characters a file name cannot hold
+        let clean = |s: &str| s.chars().map(|c| if "\\/:*?\"<>|".contains(c) { '-' } else { c }).collect::<String>();
+        Target {
+            encode: m.encode(&space),
+            tag: ColourTag { icc: embed.then(|| m.profile(&space)).flatten(), primaries: embed.then(|| m.primaries(&space)).flatten() },
+            suffix: if opts.name_space { format!("_{}", clean(&space)) } else { String::new() },
+        }
+    }
+
+    fn name(&self, base: &str) -> String {
+        format!("{base}{}", self.suffix)
+    }
+}
+
+/// Write `data` (RGBA floats 0..1, `w x h`) to `base` + the format's extension, with `layout`'s channels, as they
+/// are. Returns the path written.
 pub fn save_image(
     base: &Path,
     w: u32,
     h: u32,
     data: &[f32],
     layout: Layout,
-    srgb: [bool; 4],
+    tag: Option<&ColourTag>,
     file_type: FileType,
     depth: BitDepth,
 ) -> Result<PathBuf, String> {
-    let path = base.with_extension(file_type.extension());
+    // appended: a color space in the name may hold a dot (`Rec.709`)
+    let path = PathBuf::from(format!("{}.{}", base.display(), file_type.extension()));
     let depth = if file_type.depths().contains(&depth) { depth } else { file_type.depths()[0] };
     let layout = if layout == Layout::Rgba && !file_type.has_alpha() { Layout::Rgb } else { layout };
     let comps: &[usize] = match layout {
@@ -317,35 +354,37 @@ pub fn save_image(
         Layout::Rgba => &[0, 1, 2, 3],
     };
     let n = (w * h) as usize;
-    let value = |i: usize, c: usize| -> f32 {
-        let v = data[i * 4 + c];
-        if depth.float() && srgb[c] {
-            shard_compose::srgb_to_linear(v.clamp(0.0, 1.0))
-        } else {
-            v
-        }
-    };
+    let value = |i: usize, c: usize| -> f32 { data[i * 4 + c] };
     let err = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
     if file_type == FileType::Exr {
         use exr::prelude::*;
         let px = |x: usize, y: usize, c: usize| value(y * w as usize + x, comps[c.min(comps.len() - 1)]);
         let alpha = layout == Layout::Rgba;
         let size = Vec2(w as usize, h as usize);
+        let v = |p: [f32; 2]| Vec2(p[0], p[1]);
+        let primaries = tag.and_then(|t| t.primaries).map(|[r, g, b, w]| exr::meta::attribute::Chromaticities { red: v(r), green: v(g), blue: v(b), white: v(w) });
+        macro_rules! write_tagged {
+            ($img:expr) => {{
+                let mut img = $img;
+                img.attributes.chromaticities = primaries;
+                img.write().to_file(&path)
+            }};
+        }
         let result = if depth == BitDepth::F16 {
             let get = |p: Vec2<usize>| {
                 (f16::from_f32(px(p.0, p.1, 0)), f16::from_f32(px(p.0, p.1, 1)), f16::from_f32(px(p.0, p.1, 2)), f16::from_f32(if alpha { px(p.0, p.1, 3) } else { 1.0 }))
             };
             if alpha {
-                Image::from_channels(size, SpecificChannels::rgba(get)).write().to_file(&path)
+                write_tagged!(Image::from_channels(size, SpecificChannels::rgba(get)))
             } else {
-                Image::from_channels(size, SpecificChannels::rgb(|p: Vec2<usize>| { let c = get(p); (c.0, c.1, c.2) })).write().to_file(&path)
+                write_tagged!(Image::from_channels(size, SpecificChannels::rgb(|p: Vec2<usize>| { let c = get(p); (c.0, c.1, c.2) })))
             }
         } else {
             let get = |p: Vec2<usize>| (px(p.0, p.1, 0), px(p.0, p.1, 1), px(p.0, p.1, 2), if alpha { px(p.0, p.1, 3) } else { 1.0 });
             if alpha {
-                Image::from_channels(size, SpecificChannels::rgba(get)).write().to_file(&path)
+                write_tagged!(Image::from_channels(size, SpecificChannels::rgba(get)))
             } else {
-                Image::from_channels(size, SpecificChannels::rgb(|p: Vec2<usize>| { let c = get(p); (c.0, c.1, c.2) })).write().to_file(&path)
+                write_tagged!(Image::from_channels(size, SpecificChannels::rgb(|p: Vec2<usize>| { let c = get(p); (c.0, c.1, c.2) })))
             }
         };
         result.map_err(|e| err(&e))?;
@@ -386,7 +425,22 @@ pub fn save_image(
         (_, Layout::Rgb) => image::ImageBuffer::from_raw(w, h, collect32()).map(image::DynamicImage::ImageRgb32F),
     }
     .ok_or_else(|| err(&"image size"))?;
-    img.save_with_format(&path, fmt).map_err(|e| err(&e))?;
+    use image::ImageEncoder;
+    let Some(icc) = tag.and_then(|t| t.icc.clone()).filter(|_| matches!(file_type, FileType::Png | FileType::Jpeg | FileType::Tiff)) else {
+        img.save_with_format(&path, fmt).map_err(|e| err(&e))?;
+        return Ok(path);
+    };
+    let mut to = std::io::BufWriter::new(std::fs::File::create(&path).map_err(|e| err(&e))?);
+    fn put(img: &image::DynamicImage, mut enc: impl ImageEncoder, icc: Vec<u8>) -> image::ImageResult<()> {
+        enc.set_icc_profile(icc).map_err(image::ImageError::Unsupported)?;
+        img.write_with_encoder(enc)
+    }
+    match file_type {
+        FileType::Png => put(&img, image::codecs::png::PngEncoder::new(&mut to), icc),
+        FileType::Jpeg => put(&img, image::codecs::jpeg::JpegEncoder::new_with_quality(&mut to, 95), icc),
+        _ => put(&img, image::codecs::tiff::TiffEncoder::new(&mut to), icc),
+    }
+    .map_err(|e| err(&e))?;
     Ok(path)
 }
 
@@ -402,11 +456,15 @@ pub struct ExportOptions {
     pub padding: Option<u32>,
     /// None: the template's.
     pub normal: Option<NormalFormat>,
+    /// Color space of the colours; `None`: the project's for the bit depth.
+    pub space: Option<String>,
+    /// The color space goes in the names of the colour files.
+    pub name_space: bool,
 }
 
 impl Default for ExportOptions {
     fn default() -> Self {
-        ExportOptions { template: 0, file_type: FileType::Tga, depth: BitDepth::B8, size: None, padding: None, normal: None }
+        ExportOptions { template: 0, file_type: FileType::Tga, depth: BitDepth::B8, size: None, padding: None, normal: None, space: None, name_space: false }
     }
 }
 
@@ -416,12 +474,21 @@ pub fn export_template(st: &AppState, set: usize, dir: &Path, opts: &ExportOptio
     let tpl = all.get(opts.template).ok_or("no such template")?;
     let res = opts.size.unwrap_or_else(|| st.scene.texs.get(set).map(|t| t.w).unwrap_or(1024));
     if tpl.outputs.is_empty() {
-        return export_arma(st, set, dir, res, opts.file_type, opts.depth);
+        return export_arma(st, set, dir, res, opts);
     }
     let name = st.stacks.get(set).map(|s| s.name.clone()).ok_or("no such texture set")?;
     let (w, h) = (res, res);
     let n = (w * h) as usize;
     let comp = st.approx_compose(set, &[0, 1, 4, 7, 13], res);
+    let has_emissive = comp.channels.get(&4).map(|i| i.data.iter().any(|v| v.abs() > 1e-4));
+    let target = Target::of(st, opts);
+    let mut comp = comp;
+    for bit in [0, 4] {
+        if let Some(i) = comp.channels.get_mut(&bit) {
+            target.encode.apply(&mut i.data, i.n);
+        }
+    }
+    let has_emissive = has_emissive == Some(true);
     let chan = |bit: u32| comp.channels.get(&bit).filter(|i| i.w == w && i.h == h);
     let has_content = |bit: u32| chan(bit).is_some_and(|i| i.data.iter().any(|v| v.abs() > 1e-4));
     let nrm_stack = st.approx_normal(set, res).filter(|i| i.w == w && i.h == h);
@@ -436,7 +503,7 @@ pub fn export_template(st: &AppState, set: usize, dir: &Path, opts: &ExportOptio
     let flip_green = tpl.normal_or(opts.normal) == NormalFormat::OpenGl;
     let value = |s: Src, i: usize| -> f32 {
         match s {
-            Src::Base(c) => chan(0).map(|b| shard_compose::linear_to_srgb(b.data[i * b.n + c.min(b.n - 1)])).unwrap_or(0.5),
+            Src::Base(c) => chan(0).map(|b| b.data[i * b.n + c.min(b.n - 1)]).unwrap_or(0.5),
             Src::Roughness => chan(7).map(|r| r.data[i * r.n]).unwrap_or(0.5),
             Src::Smoothness => 1.0 - chan(7).map(|r| r.data[i * r.n]).unwrap_or(0.5),
             Src::Metallic => chan(13).map(|m| m.data[i * m.n]).unwrap_or(0.0),
@@ -450,7 +517,7 @@ pub fn export_template(st: &AppState, set: usize, dir: &Path, opts: &ExportOptio
             }
             Src::AmbientOcclusion => ao.as_ref().map(|a| sample(a, i, 0)).unwrap_or(1.0),
             Src::Height => chan(1).map(|hgt| 0.5 + 0.5 * hgt.data[i * hgt.n]).unwrap_or(0.5),
-            Src::Emissive(c) => chan(4).map(|e| shard_compose::linear_to_srgb(e.data[i * e.n + c.min(e.n - 1)])).unwrap_or(0.0),
+            Src::Emissive(c) => chan(4).map(|e| e.data[i * e.n + c.min(e.n - 1)]).unwrap_or(0.0),
             Src::One => 1.0,
             Src::Zero => 0.0,
         }
@@ -460,7 +527,7 @@ pub fn export_template(st: &AppState, set: usize, dir: &Path, opts: &ExportOptio
     let mut files = Vec::new();
     for out in &tpl.outputs {
         let needs = |bit: u32| out.channels.iter().any(|c| matches!((c, bit), (Src::Emissive(_), 4) | (Src::Height, 1)));
-        if out.optional && ((needs(4) && !has_content(4)) || (needs(1) && !has_content(1))) {
+        if out.optional && ((needs(4) && !has_emissive) || (needs(1) && !has_content(1))) {
             continue;
         }
         let mut px = vec![0f32; n * 4];
@@ -483,8 +550,10 @@ pub fn export_template(st: &AppState, set: usize, dir: &Path, opts: &ExportOptio
         } else {
             Layout::Rgb
         };
-        let srgb = c.map(|s| matches!(s, Src::Base(_) | Src::Emissive(_)));
-        let file = save_image(&dir.join(out.name.replace("$set", &name)), w, h, &px, layout, srgb, opts.file_type, opts.depth)?;
+        let colour = c.iter().any(|s| matches!(s, Src::Base(_) | Src::Emissive(_)));
+        let file_name = out.name.replace("$set", &name);
+        let file_name = if colour { target.name(&file_name) } else { file_name };
+        let file = save_image(&dir.join(file_name), w, h, &px, layout, colour.then_some(&target.tag), opts.file_type, opts.depth)?;
         files.push(file);
     }
     Ok(files)
@@ -525,7 +594,7 @@ mod tests {
             for &depth in ft.depths() {
                 for layout in [Layout::Gray, Layout::Rgb, Layout::Rgba] {
                     let base = dir.join(format!("t_{}_{:?}_{:?}", ft.label(), depth, layout));
-                    let path = save_image(&base, w, h, &data, layout, [false; 4], ft, depth).unwrap_or_else(|e| panic!("{e}"));
+                    let path = save_image(&base, w, h, &data, layout, None, ft, depth).unwrap_or_else(|e| panic!("{e}"));
                     let tol = if ft == FileType::Jpeg { 0.08 } else { 0.01 };
                     let (rw, rh, px): (u32, u32, Vec<[f32; 4]>) = if ft == FileType::Exr {
                         let img = exr::prelude::read_first_rgba_layer_from_file(
@@ -554,6 +623,28 @@ mod tests {
                 }
             }
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The ICC profile and the EXR primaries of an export are in the file and say the space it was written in.
+    #[test]
+    fn the_color_space_is_written_in_the_file() {
+        let dir = std::env::temp_dir().join(format!("shard_export_icc_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let m = shard_color::Manager::new(&shard_color::Settings { engine: shard_color::Engine::Ocio, config: "aces".into(), ..Default::default() });
+        let data: Vec<f32> = (0..32).flat_map(|_| [0.2, 0.5, 0.8, 1.0]).collect();
+        let tag = ColourTag { icc: m.profile("Utility - sRGB - Display P3"), primaries: m.primaries("ACES - ACEScg") };
+        for ft in [FileType::Png, FileType::Tiff, FileType::Jpeg] {
+            let path = save_image(&dir.join("a_Rec.709"), 8, 4, &data, Layout::Rgb, Some(&tag), ft, BitDepth::B8).unwrap();
+            assert!(path.to_string_lossy().contains("a_Rec.709."));
+            let mut dec = image::ImageReader::open(&path).unwrap().into_decoder().unwrap();
+            let icc = image::ImageDecoder::icc_profile(&mut dec).unwrap().or_else(|| shard_color::icc::in_tiff(&std::fs::read(&path).unwrap())).unwrap_or_else(|| panic!("{} has no profile", path.display()));
+            let red = shard_color::icc::to_linear(&icc).unwrap().color([1.0, 0.0, 0.0]);
+            assert!((red[0] - 1.2249).abs() < 3e-3, "{}: {red:?}", path.display());
+        }
+        let path = save_image(&dir.join("b"), 8, 4, &data, Layout::Rgb, Some(&tag), FileType::Exr, BitDepth::F16).unwrap();
+        let c = exr::meta::MetaData::read_from_file(&path, false).unwrap().headers[0].shared_attributes.chromaticities.expect("primaries");
+        assert!((c.red.0 - 0.713).abs() < 1e-3 && (c.white.1 - 0.33767).abs() < 2e-3, "{c:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

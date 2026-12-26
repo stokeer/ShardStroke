@@ -25,7 +25,7 @@ Codenames: **Umbra** (painting), **Penumbra** (procedural authoring), **Chimera*
 | TXS. Texture sets and channels | 23 | 4 | 6 | 1 |  | 12 |  |
 | LYR. Layer stack | 30 | 6 | 14 | 1 |  | 9 |  |
 | BLD. Blend modes | 10 | 6 | 1 |  |  | 3 |  |
-| EFX. Effects | 25 | 7 | 6 | 6 | 1 | 3 | 2 |
+| EFX. Effects | 25 | 8 | 5 | 6 | 1 | 3 | 2 |
 | PRO. Projections | 11 | 1 | 5 |  |  | 5 |  |
 | TLS. Painting tools | 22 |  | 11 | 1 |  | 10 |  |
 | BRS. Brushes, alphas, stencils | 12 |  | 6 |  | 1 | 5 |  |
@@ -34,15 +34,15 @@ Codenames: **Umbra** (painting), **Penumbra** (procedural authoring), **Chimera*
 | BAK. Mesh map baking | 19 | 4 | 10 | 5 |  |  |  |
 | VPT. Viewport, camera and display | 21 | 1 | 11 |  |  | 9 |  |
 | RND. Shaders and rendering | 11 | 3 |  |  |  | 8 |  |
-| CLR. Color management | 6 |  | 1 |  |  | 5 |  |
+| CLR. Color management | 6 | 6 |  |  |  |  |  |
 | EXP. Export | 12 |  | 5 |  |  | 7 |  |
 | UI. Interface | 20 | 1 | 16 |  |  | 3 |  |
 | SCR. Scripting and plugins | 5 |  | 1 |  |  | 4 |  |
 | PRF. Performance and engine | 8 | 4 | 2 |  |  | 2 |  |
 | PLS. Beyond the reference | 18 | 1 | 6 |  |  | 9 | 2 |
-| **Total** | **307** | **48** | **113** | **19** | **4** | **119** | **4** |
+| **Total** | **307** | **55** | **111** | **19** | **4** | **114** | **4** |
 
-Coverage (done, partial, approx or read): 184/307 (60%). Only `done`: 48/307.
+Coverage (done, partial, approx or read): 189/307 (62%). Only `done`: 55/307.
 
 ## PRJ. Projects and files
 
@@ -164,7 +164,7 @@ Coverage (done, partial, approx or read): 184/307 (60%). Only `done`: 48/307.
 | EFX-08 | Fill: projections beyond UV | `partial` |
 | EFX-09 | Fill: symmetry | `planned` |
 | EFX-10 | Procedural source: resolution override and factor | `done` |
-| EFX-11 | Procedural source: color space per output | `partial` |
+| EFX-11 | Procedural source: color space per output | `done` |
 | EFX-12 | Paint effect (hand painting in an effect) | `approx` |
 | EFX-13 | Eraser effect | `approx` |
 | EFX-14 | Smudge effect | `read` |
@@ -351,12 +351,12 @@ Coverage (done, partial, approx or read): 184/307 (60%). Only `done`: 48/307.
 
 | ID | Feature | Status |
 |---|---|---|
-| CLR-01 | Color space per channel (sRGB, raw, normal, data, signed data) | `partial` |
-| CLR-02 | OpenColorIO (ACES), ACEScg working space | `planned` |
-| CLR-03 | Bitmap import defaults (8, 16, float), auto-detect by name | `planned` |
-| CLR-04 | Export color pipeline (space per type / depth) | `planned` |
-| CLR-05 | Color-managed picker, swatches | `planned` |
-| CLR-06 | ICC profiles | `planned` |
+| CLR-01 | Color space per channel (sRGB, raw, normal, data, signed data) | `done` |
+| CLR-02 | OpenColorIO (ACES), ACEScg working space | `done` |
+| CLR-03 | Bitmap import defaults (8, 16, float), auto-detect by name | `done` |
+| CLR-04 | Export color pipeline (space per type / depth) | `done` |
+| CLR-05 | Color-managed picker, swatches | `done` |
+| CLR-06 | ICC profiles | `done` |
 
 ## EXP. Export
 

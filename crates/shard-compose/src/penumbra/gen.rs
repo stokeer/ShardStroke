@@ -116,13 +116,19 @@ pub(super) fn flood() -> Vec<Kind> {
             vec!["mask"],
             vec![float("angle", "Angle", 0.0, -180.0, 180.0), float("angle_random", "Angle random", 0.0, 0.0, 1.0), int("seed", "Seed", 0.0, 0.0, 1000.0)],
         ),
+        kind("flood_fill_position", "Flood fill to position", "filters", vec!["mask"], vec![choice("axis", "Axis", FLOOD_AXES, 0)]),
+        kind("flood_fill_size", "Flood fill to size", "filters", vec!["mask"], vec![choice("measure", "Measure", FLOOD_SIZES, 0), float("range", "Size shown as white", 0.25, 0.01, 1.0)]),
+        kind("flood_fill_index", "Flood fill to index", "filters", vec!["mask"], vec![]),
     ]
 }
+
+const FLOOD_AXES: &[&str] = &["X and Y (color)", "X", "Y"];
+const FLOOD_SIZES: &[&str] = &["Longest side", "Width", "Height", "Area"];
 
 const IDS: &[&str] = &[
     "fractal_sum", "voronoi", "voronoi_fractal", "anisotropic_noise", "directional_noise", "gaussian_noise", "bnw_spots", "crystal", "moisture", "fur", "plasma",
     "waveform", "scratches", "polygon", "star", "stripes", "weave", "gradient_shape", "mesh", "tile_sampler", "shape_splatter", "splatter_circular",
-    "flood_fill_grey", "flood_fill_color", "flood_fill_gradient",
+    "flood_fill_grey", "flood_fill_color", "flood_fill_gradient", "flood_fill_position", "flood_fill_size", "flood_fill_index",
 ];
 
 pub(super) fn run(id: &str, p: &dyn Fn(&str) -> f32, graph_seed: u32, side: u32, inputs: &[Option<&Image>]) -> Option<Result<Image, String>> {
@@ -423,7 +429,7 @@ fn compute(id: &str, p: &dyn Fn(&str) -> f32, graph_seed: u32, side: u32, inputs
             }))
         }
         "tile_sampler" | "shape_splatter" | "splatter_circular" => Ok(scatter_image(id, p, seed, s, inputs)),
-        "flood_fill_grey" | "flood_fill_color" | "flood_fill_gradient" => {
+        _ if id.starts_with("flood_fill") => {
             let m = grey(inputs.first().copied().flatten().ok_or("mask not connected")?);
             Ok(flood_fill(id, &m, p, seed))
         }
@@ -613,6 +619,42 @@ fn flood_fill(id: &str, m: &Image, p: &dyn Fn(&str) -> f32, seed: u32) -> Image 
                 .collect();
             Image { w: m.w, h: m.h, n: 1, data }
         }
+        "flood_fill_position" => {
+            let axis = p("axis").round() as usize;
+            let centre = |l: u32| {
+                let b = bounds[l as usize];
+                [((b[0] + b[2] + 1) as f32 * 0.5 / w as f32).rem_euclid(1.0), ((b[1] + b[3] + 1) as f32 * 0.5 / h as f32).rem_euclid(1.0), 0.0]
+            };
+            let at = |i: usize| if label[i] == u32::MAX { [0.0; 3] } else { centre(label[i]) };
+            match axis {
+                0 => Image { w: m.w, h: m.h, n: 3, data: (0..w * h).into_par_iter().flat_map_iter(at).collect() },
+                _ => Image { w: m.w, h: m.h, n: 1, data: (0..w * h).into_par_iter().map(|i| at(i)[(axis - 1).min(1)]).collect() },
+            }
+        }
+        "flood_fill_size" => {
+            let (measure, range) = (p("measure").round() as usize, p("range").max(1e-3));
+            let mut texels = vec![0u32; bounds.len()];
+            label.iter().filter(|l| **l != u32::MAX).for_each(|l| texels[*l as usize] += 1);
+            let size: Vec<f32> = bounds
+                .iter()
+                .zip(&texels)
+                .map(|(b, t)| {
+                    let (bw, bh) = ((b[2] - b[0] + 1) as f32 / w as f32, (b[3] - b[1] + 1) as f32 / h as f32);
+                    let v = match measure {
+                        0 => bw.max(bh),
+                        1 => bw,
+                        2 => bh,
+                        _ => (*t as f32 / (w * h) as f32).sqrt(),
+                    };
+                    (v / range).min(1.0)
+                })
+                .collect();
+            Image { w: m.w, h: m.h, n: 1, data: label.par_iter().map(|l| if *l == u32::MAX { 0.0 } else { size[*l as usize] }).collect() }
+        }
+        "flood_fill_index" => {
+            let k = 1.0 / bounds.len().max(1) as f32;
+            Image { w: m.w, h: m.h, n: 1, data: label.par_iter().map(|l| if *l == u32::MAX { 0.0 } else { (*l + 1) as f32 * k }).collect() }
+        }
         _ => {
             let (lo, hi) = (p("min"), p("max"));
             let data = (0..w * h).into_par_iter().map(|i| if label[i] == u32::MAX { 0.0 } else { lo + (hi - lo) * rnd(label[i], 1) }).collect();
@@ -667,6 +709,12 @@ mod tests {
         let gr = run("flood_fill_gradient", &p, 0, s, &[Some(&m)]).unwrap().unwrap();
         assert!(gr.data[8 * 32 + 2] < 0.2 && gr.data[8 * 32 + 9] > 0.8, "gradient across the piece");
         assert_eq!(gr.data[0], 0.0);
+        let on = |id: &str, k: &'static str, v: f32| run(id, &move |n| if n == k { v } else if n == "range" { 1.0 } else { 0.0 }, 0, s, &[Some(&m)]).unwrap().unwrap();
+        let (x, w) = (on("flood_fill_position", "axis", 1.0), on("flood_fill_size", "measure", 1.0));
+        assert_eq!((x.data[5 * 32 + 3], x.data[5 * 32 + 20]), (6.0 / 32.0, 23.0 / 32.0));
+        assert_eq!((w.data[5 * 32 + 3], w.data[5 * 32 + 20], w.data[0]), (8.0 / 32.0, 14.0 / 32.0, 0.0));
+        let k = on("flood_fill_index", "", 0.0);
+        assert_eq!((k.data[5 * 32 + 3], k.data[5 * 32 + 20]), (0.5, 1.0));
     }
 
     #[test]

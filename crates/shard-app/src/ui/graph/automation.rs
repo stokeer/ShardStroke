@@ -70,6 +70,11 @@ fn tweak(spec: &pn::ParamSpec, v: &Value) -> Result<Tweak, String> {
             }
             Tweak::List(pts)
         }
+        pn::ParamKind::Text(_) | pn::ParamKind::Picture => {
+            let t = v.as_str().ok_or_else(bad)?;
+            let file = matches!(spec.kind, pn::ParamKind::Picture) && !t.is_empty() && !t.starts_with("file:");
+            Tweak::Text(if file { format!("file:{t}") } else { t.to_string() })
+        }
     })
 }
 
@@ -80,6 +85,8 @@ fn param_json(spec: &pn::ParamSpec) -> Value {
         pn::ParamKind::Color => ("color", json!({ "note": "[r, g, b] 0..1 (sRGB) or \"#rrggbb\"" })),
         pn::ParamKind::Gradient => ("gradient", json!({ "note": "[{\"pos\": 0..1, \"color\": \"#rrggbb\" or [r,g,b]}, ...]" })),
         pn::ParamKind::Curve => ("curve", json!({ "note": "[[x, y], ...] 0..1, monotone cubic through the points" })),
+        pn::ParamKind::Text(start) => ("text", json!({ "default": start })),
+        pn::ParamKind::Picture => ("picture", json!({ "note": "path of an image file" })),
     };
     let mut o = json!({ "id": spec.id, "label": spec.label, "type": ty, "default": spec.default });
     if let (Some(o), Some(e)) = (o.as_object_mut(), extra.as_object()) {
@@ -109,9 +116,10 @@ impl AppState {
             if r.cmd == "graph.render_node" {
                 match self.control_render_args(&r.args) {
                     Ok((id, side)) => {
-                        let (doc, ev, reply) = (self.graph.doc.clone(), self.graph.ctl_eval.clone(), r.reply);
+                        let (doc, path, outside) = (self.graph.root(), self.graph.path(), self.graph_outside());
+                        let (ev, reply) = (self.graph.ctl_eval.clone(), r.reply);
                         let _ = std::thread::Builder::new().name("control-render".into()).spawn(move || {
-                            let out = ev.lock().map_err(|e| e.to_string()).and_then(|mut ev| render_node(&mut ev, &doc, id, side));
+                            let out = ev.lock().map_err(|e| e.to_string()).and_then(|mut ev| render_node(&mut ev, &doc, &path, outside.as_ref(), id, side));
                             let _ = reply.send(out);
                         });
                     }
@@ -126,6 +134,10 @@ impl AppState {
         }
         self.graph_record_undo(self.mode_t.max(0.0) + self.edit_rev as f64 * 1e-3);
         self.graph_after_frame();
+    }
+
+    pub(crate) fn take_pointer(&mut self) -> Vec<egui::Event> {
+        self.graph.pointer.pop_front().unwrap_or_default()
     }
 
     /// Screenshot requests for the next frame (answered by the window loop).
@@ -149,6 +161,27 @@ impl AppState {
                 self.create_new_project()?;
                 self.material = a.get("material").and_then(Value::as_bool).unwrap_or(true);
                 Ok(json!({ "mesh": mesh, "texture_sets": self.stacks.len(), "status": self.status }))
+            }
+            "app.click" => {
+                let (Some(x), Some(y)) = (num(a, "x"), num(a, "y")) else { return Err("'x' and 'y' are missing".into()) };
+                let pos = egui::pos2(x as f32, y as f32);
+                let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+                self.graph.pointer.extend([vec![egui::Event::PointerMoved(pos)], vec![button(true)], vec![button(false)], Vec::new()]);
+                Ok(json!({}))
+            }
+            "app.color" => {
+                if let Some(s) = a.get("settings") {
+                    let mut now = json!(self.colours().settings);
+                    let (Some(now_map), Some(new)) = (now.as_object_mut(), s.as_object()) else { return Err("settings is an object".into()) };
+                    now_map.extend(new.clone());
+                    let s: shard_color::Settings = serde_json::from_value(now).map_err(|e| e.to_string())?;
+                    self.set_colour_settings(&s);
+                }
+                if a["window"].as_bool() == Some(true) {
+                    self.open_project_config();
+                }
+                let m = self.colours();
+                Ok(json!({ "settings": m.settings, "working": m.working_name(), "problem": m.problem, "spaces": m.spaces(false), "views": m.views() }))
             }
             "app.save_project" => {
                 let path = a.get("path").and_then(Value::as_str).ok_or("'path' (a .shard file) is missing")?;
@@ -189,12 +222,19 @@ impl AppState {
             }
             "graph.node_types" => {
                 let cat = a.get("category").and_then(Value::as_str);
-                let list: Vec<Value> = pn::kinds()
+                let scope = match a.get("scope").and_then(Value::as_str) {
+                    Some("function") => pn::Scope::Function,
+                    Some("graph") => pn::Scope::Graph,
+                    Some(s) => return Err(format!("'{s}' is not a scope: graph or function")),
+                    None => self.graph.scope(),
+                };
+                let list: Vec<Value> = scope
+                    .kinds()
                     .iter()
                     .filter(|k| cat.is_none_or(|c| k.category == c))
                     .map(|k| json!({ "kind": k.id, "label": k.label, "category": k.category, "inputs": k.inputs, "output_channel": k.channel, "params": k.params.iter().map(param_json).collect::<Vec<_>>() }))
                     .collect();
-                Ok(json!({ "count": list.len(), "categories": CATS[1..].to_vec(), "kinds": list }))
+                Ok(json!({ "count": list.len(), "scope": if scope == pn::Scope::Function { "function" } else { "graph" }, "categories": categories(scope)[1..].to_vec(), "kinds": list }))
             }
             "graph.get" => Ok(self.control_graph()),
             "graph.list" => Ok(json!({
@@ -203,8 +243,12 @@ impl AppState {
                 "graphs": self.graph.looses.iter().enumerate().map(|(i, g)| json!({ "index": i, "name": g.name, "nodes": g.nodes.len() })).collect::<Vec<_>>(),
             })),
             "graph.new" => {
+                let template = match a.get("template").and_then(Value::as_str) {
+                    Some(t) => Some(pn::templates::NAMES.iter().position(|n| n.eq_ignore_ascii_case(t)).ok_or_else(|| format!("the templates are {:?}", pn::templates::NAMES))?),
+                    None => None,
+                };
                 self.material = true;
-                self.new_loose_graph();
+                self.new_loose_graph(template);
                 if a.get("empty").and_then(Value::as_bool).unwrap_or(false) {
                     self.graph.doc.nodes.clear();
                     self.graph.doc.links.clear();
@@ -212,7 +256,7 @@ impl AppState {
                     self.graph.doc.frames.clear();
                 }
                 if let Some(n) = a.get("name").and_then(Value::as_str) {
-                    self.graph.doc.name = n.to_string();
+                    self.graph.root_mut().name = n.to_string();
                 }
                 self.graph.touch();
                 Ok(json!({ "index": self.graph.current, "name": self.graph.doc.name, "nodes": self.graph.doc.nodes.len() }))
@@ -228,23 +272,28 @@ impl AppState {
             }
             "graph.settings" => {
                 if let Some(n) = a.get("name").and_then(Value::as_str) {
-                    self.graph.doc.name = n.to_string();
+                    self.graph.root_mut().name = n.to_string();
                 }
                 if let Some(s) = num(a, "size") {
                     let l = (s.max(256.0).log2().round() as u32).clamp(8, 12);
-                    self.graph.doc.size_log2 = l;
+                    self.graph.root_mut().size_log2 = l;
                 }
                 if let Some(s) = num(a, "seed") {
-                    self.graph.doc.seed = s.max(0.0) as u32;
+                    self.graph.root_mut().seed = s.max(0.0) as u32;
                 }
                 self.graph.touch();
-                Ok(json!({ "name": self.graph.doc.name, "size": 1u32 << self.graph.doc.size_log2, "seed": self.graph.doc.seed }))
+                let g = self.graph.root_ref();
+                Ok(json!({ "name": g.name, "size": 1u32 << g.size_log2, "seed": g.seed }))
             }
             "graph.add_node" => {
                 let kind = a.get("kind").and_then(Value::as_str).ok_or("'kind' is missing")?;
-                let k = pn::kind(kind).ok_or_else(|| format!("unknown kind '{kind}' (graph.node_types lists them)"))?;
+                let k = self.graph.scope().kinds().iter().find(|k| k.id == kind).ok_or_else(|| format!("unknown kind '{kind}' here (graph.node_types lists them)"))?;
                 let pos = [num(a, "x").unwrap_or(0.0) as f32, num(a, "y").unwrap_or(0.0) as f32];
                 let id = self.graph.doc.add(kind, pos);
+                if let Some(n) = self.graph.doc.node_mut(id) {
+                    n.inner = pn::starting_inner(kind).map(Box::new);
+                    n.name = a.get("name").and_then(Value::as_str).map(str::to_string);
+                }
                 if let Some(ps) = a.get("params").and_then(Value::as_object) {
                     if let Err(e) = self.control_set_params(id, ps) {
                         self.graph.doc.remove(id);
@@ -253,7 +302,53 @@ impl AppState {
                 }
                 self.graph.select_only(id);
                 self.graph.touch();
-                Ok(json!({ "id": id, "kind": k.id, "inputs": k.inputs }))
+                Ok(json!({ "id": id, "kind": k.id, "inputs": self.graph.doc.node(id).map(pn::input_names), "opens": pn::inner_scope(kind).is_some() }))
+            }
+            "graph.enter" => {
+                let id = id_of(a, "id")?;
+                if !self.graph.enter(id) {
+                    return Err("that node has no graph inside".into());
+                }
+                self.fit_graph();
+                Ok(self.control_graph())
+            }
+            "graph.exit" => {
+                let depth = match a.get("all").and_then(Value::as_bool) {
+                    Some(true) => 0,
+                    _ => self.graph.levels.len().saturating_sub(1),
+                };
+                self.leave_inner_graph(depth);
+                Ok(json!({ "path": self.graph.path(), "selected": self.graph.sel }))
+            }
+            "graph.group" => {
+                let ids: Vec<u32> = a.get("ids").and_then(Value::as_array).map(|v| v.iter().filter_map(Value::as_u64).map(|x| x as u32).collect()).unwrap_or_default();
+                if self.graph.scope() == pn::Scope::Function {
+                    return Err("a function cannot hold a subgraph".into());
+                }
+                let id = self.graph.doc.group(&ids, a.get("name").and_then(Value::as_str).unwrap_or("Subgraph"))?;
+                self.graph.select_only(id);
+                self.graph.touch();
+                Ok(json!({ "id": id, "inputs": self.graph.doc.node(id).map(pn::input_names) }))
+            }
+            "graph.expose" | "graph.pin" => {
+                let id = id_of(a, "id")?;
+                let param = a.get("param").and_then(Value::as_str).ok_or("'param' is missing")?;
+                let node = self.graph.doc.node(id).ok_or("no such node")?.clone();
+                if !pn::specs(&node).iter().any(|s| s.id == param) {
+                    return Err(format!("{} has no parameter '{param}'", node.kind));
+                }
+                let on = a.get("on").and_then(Value::as_bool).unwrap_or(true);
+                if cmd == "graph.expose" {
+                    if self.graph.doc.exposed.iter().any(|e| e.0 == id && e.1 == param) != on {
+                        self.graph.doc.toggle_exposed(id, param);
+                    }
+                } else if self.graph.scope() == pn::Scope::Function {
+                    return Err("a function's nodes take links on every number already".into());
+                } else if node.pins.iter().any(|p| p == param) != on {
+                    self.graph.doc.toggle_pin(id, param, pn::base_inputs(&node));
+                }
+                self.graph.touch();
+                Ok(json!({ "id": id, "param": param, "on": on, "inputs": self.graph.doc.node(id).map(pn::input_names) }))
             }
             "graph.set_params" => {
                 let id = id_of(a, "id")?;
@@ -366,10 +461,10 @@ impl AppState {
                 Ok(json!({ "nodes": self.graph.doc.nodes.len() }))
             }
             "graph.save_material" => {
-                let name = a.get("name").and_then(Value::as_str).unwrap_or(&self.graph.doc.name).to_string();
-                self.graph.doc.name = name;
+                let name = a.get("name").and_then(Value::as_str).unwrap_or(&self.graph.root_ref().name).to_string();
+                self.graph.root_mut().name = name;
                 self.graph.keep_loose();
-                let g = self.graph.doc.clone();
+                let g = self.graph.root();
                 let path = self.save_graph_material(&g).ok_or_else(|| self.status.clone())?;
                 Ok(json!({ "path": path.to_string_lossy() }))
             }
@@ -396,27 +491,27 @@ impl AppState {
 
     fn control_input(&self, to: u32, v: Option<&Value>) -> Result<u8, String> {
         let node = self.graph.doc.node(to).ok_or("no such node")?;
-        let k = pn::kind(&node.kind).ok_or("unknown kind")?;
+        let names = pn::input_names(node);
         let i = match v {
             None => 0,
-            Some(Value::String(s)) => k.inputs.iter().position(|n| n.eq_ignore_ascii_case(s)).ok_or_else(|| format!("{} has the inputs {:?}", k.id, k.inputs))?,
+            Some(Value::String(s)) => names.iter().position(|n| n.eq_ignore_ascii_case(s)).ok_or_else(|| format!("{} has the inputs {names:?}", node.kind))?,
             Some(x) => x.as_u64().ok_or("bad 'input'")? as usize,
         };
-        if i >= k.inputs.len() {
-            return Err(format!("{} has the inputs {:?}", k.id, k.inputs));
+        if i >= names.len() {
+            return Err(format!("{} has the inputs {names:?}", node.kind));
         }
         Ok(i as u8)
     }
 
     fn control_set_params(&mut self, id: u32, ps: &Map<String, Value>) -> Result<(), String> {
-        let kind = self.graph.doc.node(id).ok_or("no such node")?.kind.clone();
-        let k = pn::kind(&kind).ok_or("unknown kind")?;
+        let node = self.graph.doc.node(id).ok_or("no such node")?.clone();
+        let (kind, specs) = (&node.kind, pn::specs(&node));
         let mut set = Vec::new();
         for (name, v) in ps {
             if name == "disabled" {
                 continue;
             }
-            let spec = k.params.iter().find(|p| &p.id == name).ok_or_else(|| format!("{kind} has the parameters {:?}", k.params.iter().map(|p| p.id.as_str()).collect::<Vec<_>>()))?;
+            let spec = specs.iter().find(|p| &p.id == name).ok_or_else(|| format!("{kind} has the parameters {:?}", specs.iter().map(|p| p.id.as_str()).collect::<Vec<_>>()))?;
             set.push((name.clone(), tweak(spec, v)?));
         }
         let n = self.graph.doc.node_mut(id).ok_or("no such node")?;
@@ -433,7 +528,8 @@ impl AppState {
         json!({
             "mode": if self.baking { "bake" } else if self.material { "material" } else { "texture" },
             "project": self.project_path.as_ref().map(|p| p.to_string_lossy().into_owned()),
-            "graph": self.graph.doc.name,
+            "graph": self.graph.root_ref().name,
+            "inside": self.graph.path(),
             "linked_layer": self.graph.link.and_then(|(s, u)| self.layer_name(s, u)),
             "nodes": self.graph.doc.nodes.len(),
             "selected": self.graph.selected.iter().collect::<Vec<_>>(),
@@ -452,18 +548,24 @@ impl AppState {
             .nodes
             .iter()
             .map(|n| {
-                let k = pn::kind(&n.kind);
-                let params: Map<String, Value> = k.map(|k| k.params.iter().map(|s| (s.id.clone(), json!(pn::value(n, s)))).collect()).unwrap_or_default();
-                let inputs: Vec<Value> = k.map(|k| k.inputs.iter().enumerate().map(|(i, name)| json!({ "input": i, "name": name, "from": g.source(n.id, i as u8) })).collect()).unwrap_or_default();
+                let given = |s: &pn::ParamSpec| match &s.kind {
+                    pn::ParamKind::Text(start) => json!(pn::words(n, &s.id).unwrap_or(start)),
+                    pn::ParamKind::Picture => json!(pn::words(n, &s.id).unwrap_or("")),
+                    _ => json!(pn::value(n, s)),
+                };
+                let params: Map<String, Value> = pn::specs(n).iter().map(|s| (s.id.clone(), given(s))).collect();
+                let inputs: Vec<Value> = pn::input_names(n).iter().enumerate().map(|(i, name)| json!({ "input": i, "name": name, "from": g.source(n.id, i as u8) })).collect();
                 json!({
-                    "id": n.id, "kind": n.kind, "label": label(&n.kind), "pos": n.pos, "disabled": n.disabled,
+                    "id": n.id, "kind": n.kind, "label": node_label(n), "opens": pn::inner_scope(&n.kind).is_some(), "pos": n.pos, "disabled": n.disabled,
                     "changed": n.params.keys().collect::<Vec<_>>(), "params": params, "inputs": inputs,
                     "error": self.graph.errors.get(&n.id),
                 })
             })
             .collect();
         json!({
-            "name": g.name, "size": 1u32 << g.size_log2, "seed": g.seed,
+            "name": self.graph.root_ref().name, "size": 1u32 << self.graph.root_ref().size_log2, "seed": self.graph.root_ref().seed,
+            "inside": self.graph.path(),
+            "scope": if self.graph.scope() == pn::Scope::Function { "function" } else { "graph" },
             "linked_layer": self.graph.link.and_then(|(s, u)| self.layer_name(s, u)),
             "nodes": nodes,
             "links": g.links.iter().map(|l| json!({ "from": l.from, "to": l.to, "input": l.input })).collect::<Vec<_>>(),
@@ -476,13 +578,13 @@ impl AppState {
     fn control_render_args(&self, a: &Value) -> Result<(u32, u32), String> {
         let id = id_of(a, "id")?;
         self.graph.doc.node(id).ok_or("no such node")?;
-        Ok((id, (num(a, "size").unwrap_or(512.0) as u32).clamp(32, 1u32 << self.graph.doc.size_log2).next_power_of_two()))
+        Ok((id, (num(a, "size").unwrap_or(512.0) as u32).clamp(32, 1u32 << self.graph.root_ref().size_log2).next_power_of_two()))
     }
 
     fn control_render(&mut self, a: &Value) -> Result<Value, String> {
         let (id, side) = self.control_render_args(a)?;
         let mut ev = self.graph.ctl_eval.lock().map_err(|e| e.to_string())?;
-        render_node(&mut ev, &self.graph.doc, id, side)
+        render_node(&mut ev, &self.graph.root(), &self.graph.path(), self.graph_outside().as_ref(), id, side)
     }
 
     /// Columns by depth (sources on the left), rows in link order.
@@ -505,7 +607,7 @@ impl AppState {
         // output nodes in the last column
         let last = depth.values().copied().max().unwrap_or(0);
         for n in &g.nodes {
-            if pn::kind(&n.kind).is_some_and(|k| k.channel.is_some()) {
+            if outputs(&n.kind) == 0 {
                 depth.insert(n.id, last.max(1));
             }
         }
@@ -518,16 +620,18 @@ impl AppState {
             if let Some(n) = self.graph.doc.node_mut(id) {
                 n.pos = [d as f32 * 216.0, *y];
             }
-            *y += if self.graph.compact { 96.0 } else { 144.0 };
+            let ins = self.graph.doc.node(id).map_or(1, pn::input_count);
+            *y += canvas::node_size("", ins, self.graph.compact).y + 34.0;
         }
         self.graph.moved = true;
     }
 }
 
 /// The picture of node `id` (PNG, base64) at `side`, with its value range and the time it took.
-fn render_node(ev: &mut pn::Evaluator, doc: &MaterialGraph, id: u32, side: u32) -> Result<Value, String> {
+fn render_node(ev: &mut pn::Evaluator, doc: &MaterialGraph, path: &[u32], outside: Option<&Outside>, id: u32, side: u32) -> Result<Value, String> {
     let t = std::time::Instant::now();
-    let r = ev.run(doc, side, &[id]);
+    ev.set_externals(outside.map(|o| o.read(doc)).unwrap_or_default());
+    let r = ev.run_inside(doc, path, side, &[id]);
     let img = r.get(&id).ok_or("not evaluated")?.as_ref().map_err(|e| e.clone())?;
     let ms = t.elapsed().as_secs_f64() * 1000.0;
     let px = rgba(img);
@@ -594,5 +698,29 @@ mod tests {
         st.control_cmd("graph.arrange", &json!({})).unwrap();
         let types = st.control_cmd("graph.node_types", &json!({ "category": "noises" })).unwrap();
         assert!(types["count"].as_u64().unwrap() > 10);
+
+        // a function built inside a node, its number exposed and read from a link
+        let pp = st.control_cmd("graph.add_node", &json!({ "kind": "pixel_processor", "name": "Ramp" })).unwrap()["id"].as_u64().unwrap();
+        let inside = st.control_cmd("graph.enter", &json!({ "id": pp })).unwrap();
+        assert_eq!((&inside["scope"], &inside["inside"]), (&json!("function"), &json!([pp])));
+        let out = inside["nodes"].as_array().unwrap().iter().find(|n| n["kind"] == "fn_output").unwrap()["id"].clone();
+        assert!(st.control_cmd("graph.add_node", &json!({ "kind": "clouds" })).is_err());
+        let num = st.control_cmd("graph.add_node", &json!({ "kind": "fn_float", "params": { "value": 0.25 } })).unwrap()["id"].clone();
+        st.control_cmd("graph.connect", &json!({ "from": num, "to": out })).unwrap();
+        st.control_cmd("graph.expose", &json!({ "id": num, "param": "value" })).unwrap();
+        let mean = |st: &mut AppState, id: &Value| st.control_cmd("graph.render_node", &json!({ "id": id, "size": 32 })).unwrap()["mean"].as_f64().unwrap();
+        assert!((mean(&mut st, &num) - 0.25).abs() < 1e-6);
+        st.control_cmd("graph.exit", &json!({})).unwrap();
+        assert!((mean(&mut st, &json!(pp)) - 0.25).abs() < 1e-6);
+        let param = format!("{num}.value");
+        st.control_cmd("graph.set_params", &json!({ "id": pp, "params": { (param.as_str()): 0.75 } })).unwrap();
+        assert!((mean(&mut st, &json!(pp)) - 0.75).abs() < 1e-6);
+        let half = st.control_cmd("graph.add_node", &json!({ "kind": "uniform_grey", "params": { "value": 0.5 } })).unwrap();
+        let r = st.control_cmd("graph.pin", &json!({ "id": pp, "param": param })).unwrap();
+        let last = r["inputs"].as_array().unwrap().len() - 1;
+        st.control_cmd("graph.connect", &json!({ "from": half["id"], "to": pp, "input": last })).unwrap();
+        assert!((mean(&mut st, &json!(pp)) - 0.5).abs() < 1e-3);
+        let made = st.control_cmd("graph.new", &json!({ "template": "bricks" })).unwrap();
+        assert!(made["nodes"].as_u64().unwrap() > 5);
     }
 }

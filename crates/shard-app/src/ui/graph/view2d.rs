@@ -91,7 +91,7 @@ impl AppState {
                 }
             }
         }
-        let name = id.and_then(|id| self.graph.doc.node(id)).map(|n| label(&n.kind).to_uppercase()).unwrap_or_default();
+        let name = id.and_then(|id| self.graph.doc.node(id)).map(|n| node_label(n).to_uppercase()).unwrap_or_default();
         ui.painter().text(pos2(bar.max.x - 4.0, bar.center().y), Align2::RIGHT_CENTER, format!("{name} · {graph_side}²"), FontId::proportional(8.0), theme::TEXT_DISABLED);
         ui.add_space(4.0);
 

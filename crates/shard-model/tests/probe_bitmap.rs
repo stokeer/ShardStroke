@@ -8,7 +8,7 @@ fn walk_effects(es: &[Effect], layer: &str, where_: &str) {
         match &e.kind {
             EffectKind::Fill(f) => {
                 for s in &f.sources {
-                    if let Source::Bitmap { resource, channels, opacity } = s {
+                    if let Source::Bitmap { resource, channels, opacity, .. } = s {
                         println!(
                             "{layer} [{where_}] proj={:?} filt={} uv={:?} ch={:?} op={opacity} res={resource:?}",
                             f.projection, f.filtering, f.uv, channels

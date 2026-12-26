@@ -13,8 +13,10 @@ use std::collections::BTreeSet;
 mod automation;
 mod canvas;
 mod editors;
+mod nest;
 mod view2d;
 use canvas::{Nav, Wire};
+use nest::node_label;
 
 /// Graph tools: (name, how it is used, icon, built)
 const GTOOLS: [(&str, &str, Icon, bool); 8] = [
@@ -28,7 +30,15 @@ const GTOOLS: [(&str, &str, Icon, bool); 8] = [
     ("Sample output color", "", Icon::Dropper, false),
 ];
 
-const CATS: [&str; 10] = ["all", "noises", "patterns", "filters", "adjust", "transform", "channels", "blend", "utility", "outputs"];
+const CATS: [&str; 13] = ["all", "noises", "patterns", "filters", "adjust", "transform", "channels", "blend", "material", "function", "inputs", "utility", "outputs"];
+const FUNCTION_CATS: [&str; 8] = ["all", "constants", "variables", "sampling", "math", "vector", "logic", "result"];
+
+fn categories(scope: pn::Scope) -> &'static [&'static str] {
+    match scope {
+        pn::Scope::Graph => &CATS,
+        pn::Scope::Function => &FUNCTION_CATS,
+    }
+}
 const NODE: egui::Vec2 = egui::Vec2::new(150.0, 104.0);
 /// Largest graph seed (the bar's field, its random button and the Graph Parameters slider share it).
 const SEED_MAX: u32 = 9_999;
@@ -40,9 +50,30 @@ pub(super) fn library_len() -> usize {
     pn::kinds().len()
 }
 
+/// Where the pictures from outside the graph come from: the texture set's mesh maps and the project's bitmaps.
+struct Outside {
+    project: Option<std::path::PathBuf>,
+    urls: Vec<String>,
+    set: usize,
+    set_name: String,
+    mesh: std::sync::Arc<crate::mesh::Mesh>,
+}
+
+impl Outside {
+    fn read(&self, g: &MaterialGraph) -> pn::Externals {
+        let bitmaps = crate::bitmaps::ProjectBitmaps::open_or_detached(self.project.as_deref(), 1024);
+        let Some(b) = bitmaps.as_ref() else { return pn::Externals::default() };
+        let maps = shard_engine::compose::SetMaps::new(b, &self.urls, &self.set_name, false, Some(&self.mesh), self.set);
+        pn::Externals::collect(g, &maps, b)
+    }
+}
+
 struct Request {
     gen: u64,
+    /// The whole graph, and the nodes entered from it: the thumbnails and the 2D view are of the graph in there.
     graph: MaterialGraph,
+    path: Vec<u32>,
+    outside: Option<Outside>,
     view: Option<u32>,
     view_side: u32,
     /// Side of the material maps of the 3D Preview.
@@ -52,21 +83,35 @@ struct Request {
 /// Material maps of the 3D Preview: side, base colour (sRGB), AO / roughness / metallic, normal (RGBA8).
 pub(crate) type PreviewMaps = (u32, Vec<u8>, Vec<u8>, Vec<u8>);
 
+/// A node's picture (RGBA8) and how many of its texels have each brightness (0 to 1, the largest is 1).
+struct Thumb {
+    rgba: Vec<u8>,
+    hist: Histogram,
+}
+
+const BINS: usize = 64;
+type Histogram = [f32; BINS];
+
+fn histogram(rgba: &[u8]) -> Histogram {
+    let mut h = [0u32; BINS];
+    for c in rgba.chunks_exact(4) {
+        let l = (c[0] as u32 * 54 + c[1] as u32 * 183 + c[2] as u32 * 19) >> 8;
+        h[l as usize * BINS / 256] += 1;
+    }
+    let top = h.iter().copied().max().unwrap_or(1).max(1) as f32;
+    h.map(|v| v as f32 / top)
+}
+
 enum Response {
-    Thumbs { gen: u64, items: Vec<(u32, Result<Vec<u8>, String>)>, ms: f32, stats: (usize, usize) },
+    Thumbs { gen: u64, items: Vec<(u32, Result<Thumb, String>)>, ms: f32, stats: (usize, usize) },
     View { gen: u64, id: u32, side: u32, rgba: Result<Vec<u8>, String> },
     Material { gen: u64, maps: PreviewMaps },
 }
 
 /// The 3D Preview's maps from the graph's outputs; a missing output takes its neutral value.
 fn material_maps(g: &MaterialGraph, ev: &mut pn::Evaluator, side: u32) -> PreviewMaps {
-    let ids: Vec<(usize, u32)> =
-        pn::OUTPUTS.iter().enumerate().filter_map(|(i, (k, ..))| g.nodes.iter().find(|n| n.kind == *k).map(|n| (i, n.id))).collect();
-    let mut res = ev.run(g, side, &ids.iter().map(|x| x.1).collect::<Vec<_>>());
-    let mut out: Vec<Option<std::sync::Arc<shard_compose::Image>>> = vec![None; pn::OUTPUTS.len()];
-    for (i, id) in ids {
-        out[i] = res.remove(&id).and_then(|r| r.ok());
-    }
+    let all: Vec<usize> = (0..pn::OUTPUTS.len()).collect();
+    let out: Vec<Option<std::sync::Arc<shard_compose::Image>>> = ev.outputs(g, side, &all).into_iter().map(|r| r.and_then(|r| r.ok())).collect();
     let px = (side * side) as usize;
     let base = out[0].as_ref().map_or_else(|| [128u8, 128, 128, 255].repeat(px), |img| rgba(img));
     let nrm = out[3].as_ref().map_or_else(|| [128u8, 128, 255, 255].repeat(px), |img| rgba(img));
@@ -112,8 +157,14 @@ impl Worker {
                         r = newer;
                     }
                     let t0 = std::time::Instant::now();
-                    let ids: Vec<u32> = r.graph.nodes.iter().map(|n| n.id).collect();
-                    let items = ev.run(&r.graph, THUMB, &ids).into_iter().map(|(id, o)| (id, o.map(|img| rgba(&img)))).collect();
+                    ev.set_externals(r.outside.as_ref().map(|o| o.read(&r.graph)).unwrap_or_default());
+                    let shown = r.path.iter().try_fold(&r.graph, |g, id| g.node(*id)?.inner.as_deref());
+                    let ids: Vec<u32> = shown.map(|g| g.nodes.iter().map(|n| n.id).collect()).unwrap_or_default();
+                    let thumb = |img: &shard_compose::Image| {
+                        let rgba = rgba(img);
+                        Thumb { hist: histogram(&rgba), rgba }
+                    };
+                    let items = ev.run_inside(&r.graph, &r.path, THUMB, &ids).into_iter().map(|(id, o)| (id, o.map(|img| thumb(&img)))).collect();
                     let ms = t0.elapsed().as_secs_f32() * 1000.0;
                     if std::env::var_os("SHARD_TRACE_TIMING").is_some() {
                         eprintln!("[penumbra] thumbnails {}x{THUMB}²: {ms:.1} ms ({} reused, {} computed)", ids.len(), ev.stats.0, ev.stats.1);
@@ -124,7 +175,7 @@ impl Worker {
                     crate::wake();
                     if let Some(id) = r.view {
                         let t1 = std::time::Instant::now();
-                        let out = ev.run(&r.graph, r.view_side, &[id]).remove(&id).unwrap_or_else(|| Err("no node".into()));
+                        let out = ev.run_inside(&r.graph, &r.path, r.view_side, &[id]).remove(&id).unwrap_or_else(|| Err("no node".into()));
                         if std::env::var_os("SHARD_TRACE_TIMING").is_some() {
                             eprintln!("[penumbra] 2D view {}²: {:.1} ms", r.view_side, t1.elapsed().as_secs_f32() * 1000.0);
                         }
@@ -177,8 +228,16 @@ fn starter() -> MaterialGraph {
     g
 }
 
+/// A new graph from template `i` of [`pn::templates::NAMES`], or the plain one.
+fn from_template(i: Option<usize>) -> MaterialGraph {
+    i.and_then(pn::templates::make).unwrap_or_else(starter)
+}
+
 pub struct Graph {
+    /// The graph on the canvas: the whole one, or the one inside a node (`nest`).
     doc: MaterialGraph,
+    /// The graphs around it, from the outermost.
+    levels: Vec<nest::Level>,
     /// The graph edited is the one of this layer `(set, layer uid)`: every change goes back into it.
     link: Option<(usize, u64)>,
     /// The project's own graphs (not in a layer); `doc` is a working copy of `looses[current]` unless a layer's
@@ -211,6 +270,8 @@ pub struct Graph {
     /// The frame name field asks for the keys once, when its editing starts.
     frame_focus: bool,
     /// Screenshot requests of the automation connection, answered after the next frame.
+    /// Pointer events the control sends to the window, one group per frame.
+    pointer: std::collections::VecDeque<Vec<egui::Event>>,
     shots: Vec<std::sync::mpsc::Sender<Result<serde_json::Value, String>>>,
     /// Evaluator of the automation's node renders (they run off the UI thread and share its cache).
     ctl_eval: std::sync::Arc<std::sync::Mutex<pn::Evaluator>>,
@@ -235,6 +296,7 @@ pub struct Graph {
     lib_drag: Option<String>,
     lib_find: String,
     kind_thumbs: HashMap<String, egui::TextureHandle>,
+    outside: Option<Outside>,
     find: Option<(String, usize)>,
     /// Undo of the loose graphs (a layer's graph is undone with the layers): states before, after, and the last
     /// recorded one with its time.
@@ -242,6 +304,9 @@ pub struct Graph {
     redo: Vec<MaterialGraph>,
     last: Option<(MaterialGraph, f64)>,
     thumbs: HashMap<u32, egui::TextureHandle>,
+    hists: HashMap<u32, Histogram>,
+    /// The navigation pin F2 went to last.
+    mark: usize,
     errors: HashMap<u32, String>,
     view_tex: Option<(u32, egui::TextureHandle)>,
     worker: Option<Worker>,
@@ -321,7 +386,7 @@ pub(crate) struct PreviewJob {
 impl Graph {
     /// "GRAPH · 7 NODES · 1024 · 4 MS" for the status bar.
     pub fn summary(&self) -> String {
-        format!("GRAPH · {} NODES · {} · {:.1} MS", self.doc.nodes.len(), 1u32 << self.doc.size_log2, self.ms)
+        format!("GRAPH · {} NODES · {} · {:.1} MS", self.doc.nodes.len(), 1u32 << self.root_ref().size_log2, self.ms)
     }
 
     /// The graphs to save with the project.
@@ -329,7 +394,7 @@ impl Graph {
         let mut v = self.looses.clone();
         if self.link.is_none() {
             if let Some(g) = v.get_mut(self.current) {
-                *g = self.doc.clone();
+                *g = self.root();
             }
         }
         v
@@ -348,8 +413,9 @@ impl Graph {
     /// The loose graph being edited follows `doc`.
     fn keep_loose(&mut self) {
         if self.link.is_none() {
+            let root = self.root();
             if let Some(g) = self.looses.get_mut(self.current) {
-                *g = self.doc.clone();
+                *g = root;
             }
         }
     }
@@ -366,12 +432,18 @@ impl Graph {
     }
 
     fn view_node(&self) -> Option<u32> {
-        self.quick.or(self.viewed).or(self.sel).filter(|id| self.doc.node(*id).is_some()).or_else(|| self.output_node(self.view))
+        self.quick.or(self.viewed).or(self.sel).filter(|id| self.doc.node(*id).is_some()).or_else(|| match self.levels.is_empty() {
+            true => self.output_node(self.view),
+            false => self.doc.nodes.iter().find(|n| pn::kind(&n.kind).is_some_and(|k| k.category == "result" || k.category == "outputs")).map(|n| n.id),
+        })
     }
+
+    /// The first output node there is for channel `i`: its own, or the material's.
 
     fn output_node(&self, i: usize) -> Option<u32> {
         let (kind, ..) = pn::OUTPUTS.get(i)?;
-        self.doc.nodes.iter().find(|n| n.kind == *kind).map(|n| n.id)
+        let g = self.root_ref();
+        g.nodes.iter().find(|n| n.kind == *kind).or_else(|| g.nodes.iter().find(|n| n.kind == pn::OUT_MATERIAL)).map(|n| n.id)
     }
 
     fn request(&mut self) {
@@ -380,10 +452,11 @@ impl Graph {
         }
         let Some(w) = &self.worker else { return };
         self.sent += 1;
-        let view_side = (1u32 << self.doc.size_log2).min(1024);
+        let graph = self.root();
+        let view_side = (1u32 << graph.size_log2).min(1024);
         // the 3D Preview at the graph's size: fine patterns vanish when its maps are halved
-        let material_side = (1u32 << self.doc.size_log2).min(2048);
-        let _ = w.tx.send(Request { gen: self.sent, graph: self.doc.clone(), view: self.view_node(), view_side, material_side });
+        let material_side = (1u32 << graph.size_log2).min(2048);
+        let _ = w.tx.send(Request { gen: self.sent, graph, path: self.path(), outside: self.outside.take(), view: self.view_node(), view_side, material_side });
     }
 
     fn pump(&mut self, ctx: &egui::Context) {
@@ -406,10 +479,12 @@ impl Graph {
                     self.errors.clear();
                     let ids: Vec<u32> = items.iter().map(|(id, _)| *id).collect();
                     self.thumbs.retain(|id, _| ids.contains(id));
+                    self.hists.retain(|id, _| ids.contains(id));
                     for (id, r) in items {
                         match r {
-                            Ok(px) => {
-                                let img = egui::ColorImage::from_rgba_unmultiplied([THUMB as usize; 2], &px);
+                            Ok(t) => {
+                                let img = egui::ColorImage::from_rgba_unmultiplied([THUMB as usize; 2], &t.rgba);
+                                self.hists.insert(id, t.hist);
                                 match self.thumbs.get_mut(&id) {
                                     Some(t) => t.set(img, egui::TextureOptions::LINEAR),
                                     None => {
@@ -419,6 +494,7 @@ impl Graph {
                             }
                             Err(e) => {
                                 self.thumbs.remove(&id);
+                                self.hists.remove(&id);
                                 self.errors.insert(id, e);
                             }
                         }
@@ -460,6 +536,7 @@ impl Default for Graph {
             looses: vec![doc.clone()],
             current: 0,
             doc,
+            levels: Vec::new(),
             link: None,
             sel,
             tool: 0,
@@ -481,6 +558,7 @@ impl Default for Graph {
             sel_frame: None,
             frame_edit: None,
             frame_focus: false,
+            pointer: Default::default(),
             shots: Vec::new(),
             ctl_eval: std::sync::Arc::new(std::sync::Mutex::new(pn::Evaluator::new(512 << 20))),
             compact: false,
@@ -499,11 +577,14 @@ impl Default for Graph {
             lib_drag: None,
             lib_find: String::new(),
             kind_thumbs: HashMap::new(),
+            outside: None,
             find: None,
             undo: Vec::new(),
             redo: Vec::new(),
             last: None,
             thumbs: HashMap::new(),
+            hists: HashMap::new(),
+            mark: 0,
             errors: HashMap::new(),
             view_tex: None,
             worker: None,
@@ -519,38 +600,62 @@ impl Default for Graph {
     }
 }
 
-/// What each node kind makes with its defaults (fed with clouds), for the library.
+/// What each node kind makes with its defaults (fed with clouds; a function's node, with the position), for the
+/// library.
 fn kind_thumbnails(ctx: &egui::Context) -> HashMap<String, egui::TextureHandle> {
     let mut g = MaterialGraph::new(0, "library");
     let src = g.add("clouds", [0.0, 0.0]);
-    let ids: Vec<(String, u32)> = pn::kinds()
-        .iter()
-        .filter(|k| k.channel.is_none() && k.id != "dot")
-        .map(|k| {
-            let id = g.add(&k.id, [0.0, 0.0]);
-            for i in 0..k.inputs.len() {
-                g.connect(src, id, i as u8);
-            }
-            (k.id.clone(), id)
-        })
-        .collect();
-    let wanted: Vec<u32> = ids.iter().map(|i| i.1).collect();
-    let out = pn::Evaluator::new(64 << 20).run(&g, 64, &wanted);
+    let mut function = MaterialGraph::new(0, "functions");
+    let pos = function.add("fn_position", [0.0, 0.0]);
+    let fill = |g: &mut MaterialGraph, src: u32, kinds: &[pn::Kind]| -> Vec<(String, u32)> {
+        kinds
+            .iter()
+            .filter(|k| k.channel.is_none() && k.id != "dot" && k.category != "result")
+            .map(|k| {
+                let id = g.add(&k.id, [0.0, 0.0]);
+                for i in 0..k.inputs.len() {
+                    g.connect(src, id, i as u8);
+                }
+                if let Some(n) = g.node_mut(id) {
+                    n.inner = pn::starting_inner(&k.id).map(Box::new);
+                }
+                (k.id.clone(), id)
+            })
+            .collect()
+    };
+    let ids = fill(&mut g, src, pn::kinds());
+    let inner = fill(&mut function, pos, pn::func::kinds());
+    let host = g.add(pn::PIXEL_PROCESSOR, [0.0, 0.0]);
+    g.connect(src, host, 0);
+    if let Some(n) = g.node_mut(host) {
+        n.inner = Some(Box::new(function));
+    }
+    let mut ev = pn::Evaluator::new(64 << 20);
+    let wanted = |v: &[(String, u32)]| v.iter().map(|i| i.1).collect::<Vec<u32>>();
+    let outer = ev.run(&g, 64, &wanted(&ids));
+    let inside = ev.run_inside(&g, &[host], 64, &wanted(&inner));
     ids.into_iter()
-        .filter_map(|(kind, id)| {
-            let img = out.get(&id)?.as_ref().ok()?;
+        .map(|(kind, id)| (kind, outer.get(&id)))
+        .chain(inner.into_iter().map(|(kind, id)| (kind, inside.get(&id))))
+        .filter_map(|(kind, img)| {
+            let img = img?.as_ref().ok()?;
             let pic = egui::ColorImage::from_rgba_unmultiplied([img.w as usize, img.h as usize], &rgba(img));
             Some((kind.clone(), ctx.load_texture(format!("kind_{kind}"), pic, egui::TextureOptions::LINEAR)))
         })
         .collect()
 }
 
-/// Pins of a node: (inputs, outputs).
+/// Pins a new node of this kind has: (inputs, outputs).
 fn pins(kind: &str) -> (usize, usize) {
-    match pn::kind(kind) {
-        Some(k) => (k.inputs.len(), if k.channel.is_some() { 0 } else { 1 }),
-        None => (0, 0),
-    }
+    let ins = match kind {
+        shard_model::penumbra::SUBGRAPH => 1,
+        _ => pn::kind(kind).map_or(0, |k| k.inputs.len()),
+    };
+    (ins, outputs(kind))
+}
+
+fn outputs(kind: &str) -> usize {
+    pn::kind(kind).is_some_and(|k| k.channel.is_none() && k.category != "result") as usize
 }
 
 fn label(kind: &str) -> String {
@@ -625,6 +730,12 @@ fn param_widget(ui: &mut egui::Ui, node: &shard_model::penumbra::Node, spec: &pn
         }
         pn::ParamKind::Gradient => editors::gradient_edit(ui, salt, label, &v).map(shard_model::Tweak::List),
         pn::ParamKind::Curve => editors::curve_edit(ui, salt, label, &v).map(shard_model::Tweak::List),
+        pn::ParamKind::Text(start) => {
+            let mut t = pn::words(node, &spec.id).unwrap_or(start).to_string();
+            ui.label(RichText::new(label.to_uppercase()).size(10.0).color(theme::TEXT));
+            ui.add(egui::TextEdit::multiline(&mut t).id_salt(salt).desired_rows(2).desired_width(f32::INFINITY)).changed().then_some(shard_model::Tweak::Text(t))
+        }
+        pn::ParamKind::Picture => editors::picture_edit(ui, salt, label, pn::words(node, &spec.id).unwrap_or("")).map(shard_model::Tweak::Text),
     }
 }
 
@@ -664,14 +775,14 @@ pub(super) fn draw_graph_section(ui: &mut egui::Ui, f: &mut Fill) -> (bool, Opti
         }
     }
     if g.exposed.is_empty() {
-        ui.label(RichText::new("TURN ON \"ON THE LAYER\" IN A NODE'S PROPERTIES TO SHOW ITS PARAMETERS HERE").size(8.0).color(theme::TEXT_DISABLED));
+        ui.label(RichText::new("EXPOSE A PARAMETER IN A NODE'S PROPERTIES (THE EYE BESIDE IT) TO SHOW IT HERE").size(8.0).color(theme::TEXT_DISABLED));
     }
     for (id, param) in g.exposed.clone() {
         let Some(node) = g.node(id).cloned() else { continue };
-        let Some(kind) = pn::kind(&node.kind) else { continue };
-        let Some(spec) = kind.params.iter().find(|p| p.id == param) else { continue };
+        let specs = pn::specs(&node);
+        let Some(spec) = specs.iter().find(|p| p.id == param) else { continue };
         let own = copy && g.is_overridden(id, &param);
-        let label = format!("{}{} · {}", if own { "● " } else { "" }, kind.label, spec.label);
+        let label = format!("{}{} · {}", if own { "● " } else { "" }, node_label(&node), spec.label);
         if let Some(t) = param_widget(ui, &node, spec, &label, &format!("lx_{id}_{param}")) {
             if copy {
                 g.set_override(id, &param, t);
@@ -867,7 +978,7 @@ impl AppState {
     pub(super) fn ask_material_name(&mut self, target: Option<(usize, u64)>) {
         let g = match target {
             Some((set, uid)) => self.layer_graph(set, uid),
-            None => Some(self.graph.doc.clone()),
+            None => Some(self.graph.root()),
         };
         let Some(g) = g else { return };
         let name = match target {
@@ -933,9 +1044,9 @@ impl AppState {
             match target {
                 Some((set, uid)) => self.save_layer_as_material(set, uid, Some(name)),
                 None => {
-                    self.graph.doc.name = name;
+                    self.graph.root_mut().name = name;
                     self.graph.keep_loose();
-                    let g = self.graph.doc.clone();
+                    let g = self.graph.root();
                     self.save_graph_material(&g);
                 }
             }
@@ -976,12 +1087,15 @@ impl AppState {
         }
     }
 
-    /// A new loose graph, shown in MATERIAL.
-    fn new_loose_graph(&mut self) {
+    /// A new loose graph, shown in MATERIAL: plain, or one of the materials to start from.
+    fn new_loose_graph(&mut self, template: Option<usize>) {
         self.graph.keep_loose();
-        let mut g = starter();
+        self.graph.levels.clear();
+        let mut g = from_template(template);
         g.id = shard_model::next_uid();
-        g.name = format!("Material {}", self.graph.looses.len() + 1);
+        if template.is_none() {
+            g.name = format!("Material {}", self.graph.looses.len() + 1);
+        }
         self.graph.looses.push(g.clone());
         self.graph.current = self.graph.looses.len() - 1;
         self.graph.doc = g;
@@ -994,6 +1108,7 @@ impl AppState {
     fn show_loose_graph(&mut self, i: usize) {
         self.graph.keep_loose();
         let Some(g) = self.graph.looses.get(i).cloned() else { return };
+        self.graph.levels.clear();
         self.graph.current = i;
         self.graph.doc = g;
         self.graph.link = None;
@@ -1028,6 +1143,7 @@ impl AppState {
         }
         let Some(g) = self.layer_graph(set, uid) else { return };
         self.graph.keep_loose();
+        self.graph.levels.clear();
         self.graph.doc = g;
         self.graph.link = Some((set, uid));
         self.graph.clear_selection();
@@ -1039,6 +1155,7 @@ impl AppState {
 
     /// Back to the project's loose graph.
     fn unlink_graph(&mut self) {
+        self.graph.levels.clear();
         if let Some(l) = self.graph.looses.get(self.graph.current) {
             self.graph.doc = l.clone();
         }
@@ -1065,8 +1182,8 @@ impl AppState {
                     self.unlink_graph();
                     self.status = "The layer of that graph is gone: back to the loose graph".into();
                 }
-                Some(g) if g != self.graph.doc && !self.graph.changed => {
-                    self.graph.doc = g;
+                Some(g) if !self.graph.changed && !self.graph.moved && g != self.graph.root() => {
+                    self.graph.set_root(g);
                     self.graph.prune_selection();
                     self.graph.refresh = true;
                 }
@@ -1083,7 +1200,7 @@ impl AppState {
             self.edit_rev += 1;
             // positions only: kept in the layer, nothing to compose
             match link {
-                Some((set, uid)) => self.set_layer_graph(set, uid, self.graph.doc.clone()),
+                Some((set, uid)) => self.set_layer_graph(set, uid, self.graph.root()),
                 None => self.graph.keep_loose(),
             }
         }
@@ -1091,7 +1208,7 @@ impl AppState {
         if std::mem::take(&mut self.graph.changed) {
             match link {
                 Some((set, uid)) => {
-                    self.set_layer_graph(set, uid, self.graph.doc.clone());
+                    self.set_layer_graph(set, uid, self.graph.root());
                     self.mark_recompose();
                 }
                 None => {
@@ -1101,10 +1218,29 @@ impl AppState {
                     }
                 }
             }
-            self.graph.request();
+            self.request_graph();
         } else if refresh {
-            self.graph.request();
+            self.request_graph();
         }
+    }
+
+    /// Where the graph's outside pictures are, when it has any.
+    fn graph_outside(&self) -> Option<Outside> {
+        pn::Externals::needed(&self.graph.root()).then(|| {
+            let set = self.graph.link.map_or(self.active(), |l| l.0);
+            Outside {
+                project: self.project_path.clone(),
+                urls: self.bake_urls.clone(),
+                set,
+                set_name: self.stacks.get(set).map(|s| s.name.clone()).unwrap_or_default(),
+                mesh: self.scene.mesh.clone(),
+            }
+        })
+    }
+
+    fn request_graph(&mut self) {
+        self.graph.outside = self.graph_outside();
+        self.graph.request();
     }
 
     /// Over the graph: its bar, the add-node search; F9 goes back to painting.
@@ -1115,6 +1251,7 @@ impl AppState {
             return;
         }
         self.graph_bar(ctx);
+        self.graph_trail(ctx);
         self.add_node_popup(ctx);
         self.graph_finder(ctx);
     }
@@ -1160,7 +1297,7 @@ impl AppState {
             p.vline(hr.max.x, hr.y_range(), Stroke::new(1.0, theme::BORDER));
             let (tag, name) = match &linked {
                 Some(n) => ("LAYER", n.clone()),
-                None => ("GRAPH", self.graph.doc.name.clone()),
+                None => ("GRAPH", self.graph.root_ref().name.clone()),
             };
             let tag_col = if linked.is_some() { theme::accent() } else { theme::TEXT_DIM };
             p.text(pos2(hr.min.x + 10.0, cy - 7.0), Align2::LEFT_CENTER, tag, FontId::proportional(7.0), w::mix(tag_col, theme::BG_VIEWPORT, hh));
@@ -1175,7 +1312,7 @@ impl AppState {
             p.add(egui::Shape::convex_polygon(vec![c + vec2(-3.0, -2.0), c + vec2(3.0, -2.0), c + vec2(0.0, 2.0)], w::mix(theme::TEXT, theme::BG_VIEWPORT, hh), Stroke::NONE));
             let tip = match &linked {
                 Some(name) => format!("Graph of the layer '{name}': every change goes into it"),
-                None => format!("The project's graph '{}'", self.graph.doc.name),
+                None => format!("The project's graph '{}'", self.graph.root_ref().name),
             };
             let hresp = hresp.on_hover_text(tip);
             let menu = ui.id().with("graph_menu");
@@ -1185,7 +1322,7 @@ impl AppState {
             enum Pick {
                 Back,
                 Loose(usize),
-                New,
+                New(Option<usize>),
                 Save,
             }
             let mut pick = None;
@@ -1206,7 +1343,14 @@ impl AppState {
                     }
                 }
                 if ui.button("New graph").clicked() {
-                    pick = Some(Pick::New);
+                    pick = Some(Pick::New(None));
+                }
+                ui.separator();
+                ui.label(RichText::new("NEW FROM A MATERIAL").size(8.0).color(theme::TEXT_DIM));
+                for (i, n) in pn::templates::NAMES.iter().enumerate() {
+                    if ui.button(*n).clicked() {
+                        pick = Some(Pick::New(Some(i)));
+                    }
                 }
                 ui.separator();
                 let save = if on_layer { "Save as material (the layer becomes it)..." } else { "Save as material..." };
@@ -1217,7 +1361,10 @@ impl AppState {
             match pick {
                 Some(Pick::Back) => self.back_to_linked_layer(),
                 Some(Pick::Loose(i)) => self.show_loose_graph(i),
-                Some(Pick::New) => self.new_loose_graph(),
+                Some(Pick::New(t)) => {
+                    self.new_loose_graph(t);
+                    self.fit_graph();
+                }
                 Some(Pick::Save) => self.ask_material_name(self.graph.link),
                 None => {}
             }
@@ -1234,7 +1381,7 @@ impl AppState {
             };
             let lr = p.text(pos2(x, cy), Align2::LEFT_CENTER, "SIZE", FontId::proportional(7.0), theme::TEXT_DIM);
             let sr = Rect::from_min_size(pos2(lr.max.x + 6.0, cy - 12.0), vec2(70.0, 24.0));
-            let size = 1u32 << self.graph.doc.size_log2;
+            let size = 1u32 << self.graph.root_ref().size_log2;
             let sresp = field(&p, ui, sr, ui.id().with("gsize"), size.to_string()).on_hover_text("Output size of the graph");
             let size_menu = ui.id().with("gsize_menu");
             if sresp.clicked() {
@@ -1244,23 +1391,24 @@ impl AppState {
             egui::popup::popup_below_widget(ui, size_menu, &sresp, egui::PopupCloseBehavior::CloseOnClick, |ui| {
                 ui.set_min_width(90.0);
                 for l in 8..=12u32 {
-                    if ui.selectable_label(l == self.graph.doc.size_log2, format!("{}", 1u32 << l)).clicked() {
+                    if ui.selectable_label(l == self.graph.root_ref().size_log2, format!("{}", 1u32 << l)).clicked() {
                         new_size = Some(l);
                     }
                 }
             });
             if let Some(l) = new_size {
-                self.graph.doc.size_log2 = l;
+                self.graph.root_mut().size_log2 = l;
                 self.graph.touch();
             }
             x = sr.max.x + 14.0;
             let lr = p.text(pos2(x, cy), Align2::LEFT_CENTER, "SEED", FontId::proportional(7.0), theme::TEXT_DIM);
             let dr = Rect::from_min_size(pos2(lr.max.x + 6.0, cy - 12.0), vec2(54.0, 24.0));
-            let dresp = field(&p, ui, dr, ui.id().with("gseed"), self.graph.doc.seed.to_string()).on_hover_text("Seed of every random node: drag to change");
+            let dresp = field(&p, ui, dr, ui.id().with("gseed"), self.graph.root_ref().seed.to_string()).on_hover_text("Seed of every random node: drag to change");
             if dresp.dragged() {
                 let d = (dresp.drag_delta().x * 0.25).round() as i64;
                 if d != 0 {
-                    self.graph.doc.seed = (self.graph.doc.seed as i64 + d).clamp(0, SEED_MAX as i64) as u32;
+                    let seed = &mut self.graph.root_mut().seed;
+                    *seed = (*seed as i64 + d).clamp(0, SEED_MAX as i64) as u32;
                     self.graph.touch();
                 }
             }
@@ -1269,7 +1417,7 @@ impl AppState {
             w::paint_icon_button(ui, rr, &rresp, Icon::Reset, false, true);
             if rresp.on_hover_text("A new random seed").clicked() {
                 let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(7);
-                self.graph.doc.seed = t % (SEED_MAX + 1);
+                self.graph.root_mut().seed = t % (SEED_MAX + 1);
                 self.graph.touch();
             }
             x = rr.max.x + 8.0;
@@ -1357,14 +1505,20 @@ impl AppState {
         let at = pos2(at.x.min(screen.max.x - 560.0).max(screen.min.x), at.y.min(screen.max.y - 400.0).max(screen.min.y));
         let r = Rect::from_min_size(at + vec2(0.0, -6.0 * (1.0 - k)), vec2(560.0, 400.0));
         let q = self.graph.add_find.to_lowercase();
-        let cat = CATS[self.graph.add_cat];
+        let scope = self.graph.scope();
+        let cats = categories(scope);
+        self.graph.add_cat = self.graph.add_cat.min(cats.len() - 1);
+        let cat = cats[self.graph.add_cat];
         let wire = self.graph.add_wire;
-        let mut items: Vec<(u8, &pn::Kind)> = pn::kinds()
+        let host = self.graph.host_kind().map(str::to_string);
+        let mut items: Vec<(u8, &pn::Kind)> = scope
+            .kinds()
             .iter()
+            .filter(|kd| nest::offered(kd, host.as_deref()))
             .filter(|kd| cat == "all" || kd.category == cat)
             .filter(|kd| match wire {
-                Some(Wire::Out(_)) => !kd.inputs.is_empty(),
-                Some(Wire::In(..)) => kd.channel.is_none(),
+                Some(Wire::Out(_)) => pins(&kd.id).0 > 0,
+                Some(Wire::In(..)) => outputs(&kd.id) > 0,
                 None => true,
             })
             .filter_map(|kd| {
@@ -1385,9 +1539,9 @@ impl AppState {
         }
         let fr_bottom = r.min.y + 54.0;
         let font = FontId::proportional(8.0);
-        let mut tabs = Vec::with_capacity(CATS.len());
+        let mut tabs = Vec::with_capacity(cats.len());
         let (mut x, mut ty) = (r.min.x + 10.0, fr_bottom + 6.0);
-        for c in CATS {
+        for c in cats {
             let ww = ctx.fonts(|f| f.layout_no_wrap(c.to_uppercase(), font.clone(), Color32::WHITE).size().x) + 16.0;
             if x + ww > r.max.x - 10.0 && x > r.min.x + 10.0 {
                 x = r.min.x + 10.0;
@@ -1425,7 +1579,7 @@ impl AppState {
             if k < 0.3 {
                 te.request_focus();
             }
-            for (i, (c, cr)) in CATS.iter().zip(&tabs).enumerate() {
+            for (i, (c, cr)) in cats.iter().zip(&tabs).enumerate() {
                 let cr = *cr;
                 let resp = ui.interact(cr, ui.id().with(("add_cat", i)), Sense::click());
                 if resp.clicked() {
@@ -1458,7 +1612,7 @@ impl AppState {
                     pick = Some(n);
                 }
             }
-            p.text(pos2(r.min.x + 12.0, r.max.y - 10.0), Align2::LEFT_CENTER, format!("ENTER ADDS · ESC CLOSES · {} / {}", items.len(), pn::kinds().len()), FontId::proportional(8.0), theme::TEXT_DISABLED);
+            p.text(pos2(r.min.x + 12.0, r.max.y - 10.0), Align2::LEFT_CENTER, format!("ENTER ADDS · ESC CLOSES · {} / {}", items.len(), scope.kinds().len()), FontId::proportional(8.0), theme::TEXT_DISABLED);
         });
         if let Some(n) = pick {
             if let Some(kd) = items.get(n) {
@@ -1556,10 +1710,14 @@ impl AppState {
         ui.add_space(4.0);
         let q = self.graph.lib_find.to_lowercase();
         let mut add = None;
+        let scope = self.graph.scope();
+        let host = self.graph.host_kind().map(str::to_string);
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            for cat in &CATS[1..] {
-                let list: Vec<&pn::Kind> = pn::kinds()
+            for cat in &categories(scope)[1..] {
+                let list: Vec<&pn::Kind> = scope
+                    .kinds()
                     .iter()
+                    .filter(|kd| nest::offered(kd, host.as_deref()))
                     .filter(|kd| kd.category == *cat)
                     .filter(|kd| {
                         let hay = format!("{} {} {}", kd.label.to_lowercase(), kd.id.replace('_', " "), kd.category);
@@ -1615,32 +1773,94 @@ impl AppState {
             ui.label(RichText::new(e.to_uppercase()).size(8.0).color(theme::ERROR));
         }
         ui.add_space(6.0);
-        if kind.params.is_empty() {
+        w::form_row(ui, "Name", |ui| {
+            let mut name = node.name.clone().unwrap_or_default();
+            if ui.add(egui::TextEdit::singleline(&mut name).id_salt(("gname", id)).hint_text(&kind.label).desired_width(f32::INFINITY)).changed() {
+                if let Some(n) = self.graph.doc.node_mut(id) {
+                    n.name = Some(name).filter(|n| !n.trim().is_empty());
+                }
+                self.graph.moved = true;
+            }
+        });
+        let scope = pn::inner_scope(&node.kind);
+        if let Some(sc) = scope {
+            let (text, tip) = match sc {
+                pn::Scope::Function => ("EDIT THE FUNCTION", "Open what this node computes, in the graph"),
+                pn::Scope::Graph => ("OPEN THE SUBGRAPH", "Open the graph inside this node"),
+            };
+            if w::form_row(ui, "Inside", |ui| ui.button(text).on_hover_text(tip).clicked()) {
+                self.open_inner_graph(id);
+                return;
+            }
+        }
+        let specs = pn::specs(&node);
+        if specs.is_empty() {
             ui.label(RichText::new("NO PARAMETERS").size(8.0).color(theme::TEXT_DISABLED));
         }
-        let mut set: Option<(String, shard_model::Tweak)> = None;
-        let mut expose: Option<String> = None;
-        let linked = self.graph.link.is_some();
-        for spec in &kind.params {
-            if let Some(t) = param_widget(ui, &node, spec, &spec.label, &format!("gp_{id}_{}", spec.id)) {
-                set = Some((spec.id.clone(), t));
+        if specs.iter().any(|s| matches!(s.kind, pn::ParamKind::Picture)) {
+            let shelf: Vec<(String, String)> =
+                self.assets.iter().filter(|a| a.kind == crate::library::AssetKind::Texture).map(|a| (a.name.clone(), format!("file:{}", a.path.display()))).collect();
+            ui.data_mut(|d| d.insert_temp::<editors::Textures>(editors::textures_id(), std::sync::Arc::new(shelf)));
+        }
+        let mut set: Vec<(String, shard_model::Tweak)> = Vec::new();
+        let (mut expose, mut pin) = (None, None);
+        if node.kind == "levels" {
+            let hist = self.graph.doc.source(id, 0).and_then(|s| self.graph.hists.get(&s)).copied();
+            let v = |k: &str| specs.iter().find(|s| s.id == k).map_or(0.0, |s| pn::value(&node, s)[0]);
+            if let Some((k, x)) = editors::levels_edit(ui, id, hist.as_ref(), [v("in_low"), v("in_high"), v("gamma"), v("out_low"), v("out_high")]) {
+                set.push((k.into(), shard_model::Tweak::Float(x)));
             }
-            if linked {
+        }
+        let inside = !self.graph.levels.is_empty();
+        let function = self.graph.scope() == pn::Scope::Function;
+        for spec in specs.iter() {
+            // an input's own value has no say while something is linked to it
+            let fed = pn::input_names(&node).iter().position(|n| *n == spec.id).is_some_and(|k| function && self.graph.doc.source(id, k as u8).is_some());
+            let pinned = node.pins.iter().position(|p| *p == spec.id);
+            let driven = pinned.is_some_and(|k| self.graph.doc.source(id, (pn::base_inputs(&node) + k) as u8).is_some());
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                let ww = ui.available_width() - 46.0;
+                ui.vertical(|ui| {
+                    ui.set_width(ww);
+                    ui.add_enabled_ui(!fed && !driven, |ui| {
+                        if let Some(t) = param_widget(ui, &node, spec, &spec.label, &format!("gp_{id}_{}", spec.id)) {
+                            set.push((spec.id.clone(), t));
+                        }
+                    });
+                });
+                let small = |ui: &mut egui::Ui, icon: Icon, on: bool, tip: &str| {
+                    let (r, resp) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::click());
+                    let col = if on { theme::accent() } else if resp.hovered() { theme::TEXT } else { theme::TEXT_DISABLED };
+                    crate::icons::draw(ui.painter(), r.shrink(4.0), icon, col);
+                    resp.on_hover_text(tip).clicked()
+                };
+                let number = matches!(spec.kind, pn::ParamKind::Float { .. } | pn::ParamKind::Choice(_) | pn::ParamKind::Color);
+                if !function && number {
+                    if small(ui, Icon::Link, pinned.is_some(), "Read it from a link: the node gets an input for it (the average of the picture)") {
+                        pin = Some(spec.id.clone());
+                    }
+                } else {
+                    ui.add_space(22.0);
+                }
                 let on = self.graph.doc.exposed.iter().any(|e| e.0 == id && e.1 == spec.id);
-                if w::form_toggle(ui, "On the layer", on) {
+                let tip = if inside { "Make it a parameter of the node this graph is in" } else { "Show it on the layer and in the saved material" };
+                if small(ui, if on { Icon::Eye } else { Icon::EyeOff }, on, tip) {
                     expose = Some(spec.id.clone());
                 }
-            }
+            });
         }
         if let Some(k) = expose {
             self.graph.doc.toggle_exposed(id, &k);
             self.graph.touch();
         }
-        if let Some((k, v)) = set {
-            if let Some(n) = self.graph.doc.node_mut(id) {
-                n.params.insert(k, v);
-                self.graph.touch();
-            }
+        if let Some(k) = pin {
+            self.graph.doc.toggle_pin(id, &k, pn::base_inputs(&node));
+            self.graph.touch();
+        }
+        if let Some(n) = self.graph.doc.node_mut(id).filter(|_| !set.is_empty()) {
+            n.params.extend(set);
+            self.graph.touch();
         }
     }
 
@@ -1794,15 +2014,15 @@ impl AppState {
     pub(super) fn graph_params_pane(&mut self, ui: &mut egui::Ui) {
         w::form_row(ui, "Output size", |ui| {
             let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
-            let at = self.graph.doc.size_log2.clamp(9, 12) as usize - 9;
+            let at = self.graph.root_ref().size_log2.clamp(9, 12) as usize - 9;
             if let Some(k) = w::segmented_at(ui, r, &[("512", true, ""), ("1K", true, ""), ("2K", true, ""), ("4K", true, "")], at) {
-                self.graph.doc.size_log2 = 9 + k as u32;
+                self.graph.root_mut().size_log2 = 9 + k as u32;
                 self.graph.touch();
             }
         });
-        let mut seed = self.graph.doc.seed as f32;
+        let mut seed = self.graph.root_ref().seed as f32;
         if w::form_slider(ui, "Seed", &mut seed, 0.0..=SEED_MAX as f32, 0) {
-            self.graph.doc.seed = seed.round().max(0.0) as u32;
+            self.graph.root_mut().seed = seed.round().max(0.0) as u32;
             self.graph.touch();
         }
     }
@@ -1812,6 +2032,7 @@ impl AppState {
             let node = self.graph.output_node(i);
             let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::click());
             if resp.clicked() {
+                self.leave_inner_graph(0);
                 self.graph.view = i;
                 if node.is_some() {
                     self.graph.pick(node);
@@ -1824,7 +2045,7 @@ impl AppState {
             p.rect_filled(r, 0.0, w::mix(w::mix(Color32::TRANSPARENT, theme::WIDGET_HOVER, h), theme::SELECTED, on));
             p.rect_filled(Rect::from_min_size(r.min, vec2(2.0, r.height() * on)), 0.0, theme::accent());
             let tr = Rect::from_center_size(pos2(r.min.x + 24.0, r.center().y), vec2(30.0, 30.0));
-            match node.and_then(|id| self.graph.thumbs.get(&id)) {
+            match node.filter(|_| self.graph.levels.is_empty()).and_then(|id| self.graph.thumbs.get(&id)) {
                 Some(t) => {
                     p.image(t.id(), tr, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
                 }
@@ -2013,7 +2234,7 @@ mod tests {
         let mut st = AppState::new();
         st.sync_stacks();
         let first = st.graph.doc.id;
-        st.new_loose_graph();
+        st.new_loose_graph(None);
         let second = st.graph.doc.id;
         assert_ne!(first, second);
         let lv = st.graph.doc.nodes.iter().find(|n| n.kind == "levels").unwrap().id;

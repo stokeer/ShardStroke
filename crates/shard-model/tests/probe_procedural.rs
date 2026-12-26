@@ -353,7 +353,7 @@ fn mask_effects_of_layer() {
                         } else {
                             let ch = match s {
                                 shard_model::Source::Uniform { channels, color, opacity } => format!("channels={:#x} color={:?} opacity={opacity}", channels.0, color),
-                                shard_model::Source::Bitmap { channels, resource, opacity } => format!("channels={:#x} bitmap={:?} opacity={opacity}", channels.0, resource.as_deref().map(|r| r.split('?').next().unwrap_or(r))),
+                                shard_model::Source::Bitmap { channels, resource, opacity, .. } => format!("channels={:#x} bitmap={:?} opacity={opacity}", channels.0, resource.as_deref().map(|r| r.split('?').next().unwrap_or(r))),
                                 shard_model::Source::Reference { channels, target, opacity, .. } => format!("channels={:#x} reference->{target} opacity={opacity}", channels.0),
                                 _ => String::new(),
                             };
@@ -575,7 +575,7 @@ fn layer_detail() {
     fn src(s: &shard_model::Source) -> String {
         match s {
             shard_model::Source::Uniform { channels, color, opacity } => format!("uniform ch={:x} {color:?} op={opacity}", channels.0),
-            shard_model::Source::Bitmap { channels, resource, opacity } => format!("bitmap ch={:x} {resource:?} op={opacity}", channels.0),
+            shard_model::Source::Bitmap { channels, resource, opacity, .. } => format!("bitmap ch={:x} {resource:?} op={opacity}", channels.0),
             shard_model::Source::Procedural { channels, procedural, opacity } => {
                 format!("procedural ch={:x} {:?} tweaks={:?} op={opacity}", channels.0, procedural.graph_name(), procedural.tweaks)
             }
@@ -926,7 +926,7 @@ fn paint_detail() {
         for c in &a.color {
             let d = match c {
                 shard_model::Source::Uniform { channels, color, opacity } => format!("uniform ch={:x} {color:?} op={opacity}", channels.0),
-                shard_model::Source::Bitmap { channels, resource, opacity } => format!("bitmap ch={:x} {resource:?} op={opacity}", channels.0),
+                shard_model::Source::Bitmap { channels, resource, opacity, .. } => format!("bitmap ch={:x} {resource:?} op={opacity}", channels.0),
                 shard_model::Source::Procedural { channels, procedural, opacity } => {
                     format!("procedural ch={:x} {:?} res={:?} tweaks={:?} op={opacity}", channels.0, procedural.graph_name(), procedural.resource, procedural.tweaks)
                 }

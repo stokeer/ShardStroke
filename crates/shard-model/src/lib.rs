@@ -55,6 +55,9 @@ impl BlendMode {
     pub const NORMAL: BlendMode = BlendMode(2);
     pub const MULTIPLY: BlendMode = BlendMode(4);
     pub const PASSTHROUGH: BlendMode = BlendMode(25);
+    pub const LINEAR_DODGE: BlendMode = BlendMode(10);
+    /// Linear dodge on a signed float channel, whose sum is not cut at 1 (never stored in a file).
+    pub const OPEN_ADD: BlendMode = BlendMode(138);
     pub fn name(&self) -> &'static str {
         shard_formats::enums::blending_mode_name(self.0 as i64).unwrap_or("?")
     }
@@ -189,6 +192,7 @@ pub enum Tweak {
     Other,
     /// Any number of values (a gradient's keys, a curve's points).
     List(Vec<f32>),
+    Text(String),
 }
 
 /// `DataResolutionOverride`: the resolution a procedural source is evaluated at.
@@ -254,15 +258,22 @@ impl Procedural {
 pub struct ProceduralOutput {
     pub id: String,
     pub channels: ChannelSet,
-    /// Output colour space: 0 = auto (data), 1 = raw, 2 = data, 3 = data - signed normalized
-    /// (`workflowLegacy` as stored; every file seen so far has 0).
-    pub color_space: i32,
+    /// Color space of the output: a name or a `shard_color::choice`; `None`: the project's rule.
+    #[serde(default)]
+    pub space: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Source {
     Uniform { channels: ChannelSet, color: Option<[f32; 3]>, opacity: f32 },
-    Bitmap { channels: ChannelSet, resource: Option<String>, opacity: f32 },
+    Bitmap {
+        channels: ChannelSet,
+        resource: Option<String>,
+        opacity: f32,
+        /// Color space of the picture: a name or a `shard_color::choice`; `None`: the project's rule.
+        #[serde(default)]
+        space: Option<String>,
+    },
     Procedural { channels: ChannelSet, procedural: Procedural, opacity: f32 },
     /// Value of an anchor point (`DataActionAnchor` uid `target`) elsewhere in the stack.
     Reference {

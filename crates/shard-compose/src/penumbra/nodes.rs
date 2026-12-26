@@ -344,7 +344,7 @@ pub(super) fn gradient(m: &Image, x: usize, y: usize) -> (f32, f32) {
     (gx, gy)
 }
 
-fn transform(src: &Image, offset: [f32; 2], rotation: f32, scale: [f32; 2], tile: bool) -> Image {
+pub(super) fn transform(src: &Image, offset: [f32; 2], rotation: f32, scale: [f32; 2], tile: bool) -> Image {
     let (w, h) = (src.w as f32, src.h as f32);
     let (sn, cs) = rotation.to_radians().sin_cos();
     let sc = scale.map(|k| if k.abs() < 1e-3 { 1e-3f32.copysign(k) } else { k });

@@ -9,8 +9,9 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use shard_compose::{BitmapProvider, Image};
-use shard_formats::image::{self, PixelFormat};
+use shard_color::{Depth, Manager};
+use shard_compose::{BitmapProvider, Image, Stored};
+use shard_formats::image::{self as spp, PixelFormat};
 use shard_formats::Container;
 
 pub struct ProjectBitmaps {
@@ -88,40 +89,12 @@ impl ProjectBitmaps {
         [sbsar, image].iter().any(|m| self.read(m).is_some_and(|b| keep(m, &b)))
     }
 
-    /// Does the project blend in ACEScg? `colorManagementWorkflow` 1 is OCIO; with the ACES config its working
-    /// space is ACEScg (a test tank), while 2 (Adobe colour engine) works in linear sRGB. Read once per file;
-    /// `SHARD_WORKING=srgb|aces` overrides it.
-    pub fn aces_working(&self) -> bool {
-        match std::env::var("SHARD_WORKING").ok().as_deref() {
-            Some("srgb") => return false,
-            Some("aces") => return true,
-            _ => {}
-        }
-        static FLAGS: std::sync::OnceLock<std::sync::Mutex<HashMap<String, bool>>> = std::sync::OnceLock::new();
-        let flags = FLAGS.get_or_init(Default::default);
-        if let Some(v) = flags.lock().ok().and_then(|m| m.get(&self.key).copied()) {
-            return v;
-        }
-        let read = || -> Option<bool> {
+    /// The color management of the project this provider reads.
+    pub fn colour(&self) -> Arc<Manager> {
+        crate::colour::of(&self.key, || {
             let root = self.container.write().unwrap().as_mut()?.decode("paint/document.bin").ok()?;
-            let o = root.as_object()?;
-            if o.get("colorManagementWorkflow")?.as_i64()? != 1 {
-                return Some(false);
-            }
-            let cfg = o
-                .get("colorManagementOCIO")
-                .and_then(|v| v.as_object())
-                .and_then(|c| c.get("colorConfigFilepath"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            Some(cfg.contains("aces"))
-        };
-        let v = read().unwrap_or(false);
-        if let Ok(mut m) = flags.lock() {
-            m.insert(self.key.clone(), v);
-        }
-        v
+            Some(crate::colour::settings_in(root.as_object()?))
+        })
     }
 
     /// Project file and size class of this provider (what its decoded bitmaps depend on).
@@ -239,7 +212,12 @@ impl ProjectBitmaps {
             }
         }
         if let Some(path) = resource.strip_prefix("file:") {
-            return load_png_file(path, max_dim);
+            let mut img = read_image_file(Path::new(path))?;
+            while img.w.max(img.h) > max_dim {
+                img = halve(&img);
+            }
+            remember(resource, stored_in(Path::new(path)));
+            return Some(img);
         }
         if let Some(path) = resource.strip_prefix(crate::bake::BAKED) {
             let mut img = read_image_file(Path::new(path))?;
@@ -252,15 +230,16 @@ impl ProjectBitmaps {
         // some resources (Painter-baked mesh maps) are stored under the bare hash, without `.image`
         let bare = member.trim_end_matches(".image").to_string();
         let bytes = self.read(&member).or_else(|| self.read(&bare))?;
-        let img = image::decode(&bytes).ok()?;
+        let mut img = spp::decode(&bytes).ok()?;
         drop(bytes);
         let rgba = img.to_rgba_f32().ok()?;
-        if matches!(img.format, PixelFormat::Lum16) {
-            if let Ok(mut w) = WIDE.get_or_init(Default::default).lock() {
-                w.insert(resource.to_string());
-            }
-        }
-        let n = if img.format == PixelFormat::Lum8 { 1 } else { 3 };
+        let depth = match img.format {
+            PixelFormat::Lum8 | PixelFormat::Bgra8 => Depth::Int8,
+            PixelFormat::Lum16 | PixelFormat::Rgba16 => Depth::Int16,
+            _ => Depth::Float,
+        };
+        remember(resource, Stored { depth, icc: img.icc.take().map(Arc::new) });
+        let n = if img.format.is_grey() { 1 } else { 3 };
         let mut data = Vec::with_capacity((img.width * img.height) as usize * n);
         for px in rgba.chunks_exact(4) {
             data.extend_from_slice(&px[..n]);
@@ -273,15 +252,23 @@ impl ProjectBitmaps {
     }
 }
 
-/// Resources decoded from a 16-bit grey image (Painter's own bakes).
-static WIDE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> = std::sync::OnceLock::new();
+fn remember(resource: &str, how: Stored) {
+    if let Ok(mut w) = STORED.get_or_init(Default::default).lock() {
+        w.insert(resource.to_string(), how);
+    }
+}
+
+/// How the decoded resources are stored in the project or on disk.
+static STORED: std::sync::OnceLock<std::sync::Mutex<HashMap<String, Stored>>> = std::sync::OnceLock::new();
+
+/// How `resource` is stored, once it was decoded.
+pub fn stored(resource: &str) -> Stored {
+    STORED.get().and_then(|w| w.lock().ok()).and_then(|w| w.get(resource).cloned()).unwrap_or_default()
+}
 
 impl BitmapProvider for ProjectBitmaps {
-    /// A 16-bit grey bitmap (Painter's baked curvature, ...) filling a colour channel is sRGB-encoded: a test pistol's and
-    /// a test tank's `Curvalture` (the baked curvature in Overlay) read raw lit the whole set (base colour 11.7 ->
-    /// 4.7, 16.7 -> 4.2); the 8-bit imported maps of a test vehicle are raw.
-    fn colour_encoded(&self, resource: &str) -> bool {
-        WIDE.get().and_then(|w| w.lock().ok()).is_some_and(|w| w.contains(resource))
+    fn stored(&self, resource: &str) -> Stored {
+        stored(resource)
     }
 
     fn bitmap(&self, resource: &str) -> Option<Arc<Image>> {
@@ -322,8 +309,7 @@ fn halve(i: &Image) -> Image {
     Image { w, h, n: i.n, data }
 }
 
-/// A PNG from the shelf as a float image: grayscale stays one component, colour becomes linear RGB.
-/// A baked or imported mesh map: 16-bit PNG at full precision, any other image (TGA, EXR, JPEG, TIFF...) through
+/// A picture file: 16-bit PNG at full precision, any other image (TGA, EXR, JPEG, TIFF...) through
 /// `texturecraft-formats`; grey when every texel is.
 pub fn read_image_file(path: &Path) -> Option<Image> {
     if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("png")) {
@@ -331,37 +317,74 @@ pub fn read_image_file(path: &Path) -> Option<Image> {
             return Some(img);
         }
     }
-    let d = texturecraft_formats::decode_image(&std::fs::read(path).ok()?).ok()?;
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.starts_with(&EXR) {
+        return read_exr(&bytes);
+    }
+    let d = texturecraft_formats::decode_image(&bytes).ok()?;
     let grey = d.rgba.iter().all(|p| p[0] == p[1] && p[1] == p[2]);
     let n = if grey { 1 } else { 3 };
     let data = d.rgba.iter().flat_map(|p| p[..n].to_vec()).collect();
     Some(Image { w: d.width, h: d.height, n, data })
 }
 
-fn load_png_file(path: &str, max_dim: u32) -> Option<Image> {
-    let f = std::fs::File::open(path).ok()?;
-    let mut dec = png::Decoder::new(std::io::BufReader::new(f));
-    dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
-    let mut r = dec.read_info().ok()?;
-    let mut buf = vec![0u8; r.output_buffer_size()];
-    let info = r.next_frame(&mut buf).ok()?;
-    let ch = info.color_type.samples();
-    let (w, h) = (info.width, info.height);
-    let gray = ch <= 2;
-    let n = if gray { 1 } else { 3 };
-    let mut data = Vec::with_capacity((w * h) as usize * n);
-    for p in buf[..info.buffer_size()].chunks_exact(ch) {
-        if gray {
-            data.push(p[0] as f32 / 255.0);
-        } else {
-            for c in 0..3 {
-                data.push(shard_compose::srgb_to_linear(p[c] as f32 / 255.0));
-            }
-        }
+const EXR: [u8; 4] = [0x76, 0x2f, 0x31, 0x01];
+
+/// The color channels of an EXR file, or its first channel when it has no red, green and blue.
+fn read_exr(bytes: &[u8]) -> Option<Image> {
+    use exr::prelude::{read, ReadChannels, ReadLayers};
+    let img = read().no_deep_data().largest_resolution_level().all_channels().first_valid_layer().all_attributes().from_buffered(std::io::Cursor::new(bytes)).ok()?;
+    let list = &img.layer_data.channel_data.list;
+    let named = |n: &str| list.iter().find(|c| c.name.to_string().eq_ignore_ascii_case(n));
+    let used = match (named("R"), named("G"), named("B")) {
+        (Some(r), Some(g), Some(b)) => vec![r, g, b],
+        _ => vec![named("Y").or_else(|| list.first())?],
+    };
+    let (w, h, n) = (img.layer_data.size.width(), img.layer_data.size.height(), used.len());
+    let mut data = vec![0.0; w * h * n];
+    for (k, c) in used.iter().enumerate() {
+        data.iter_mut().skip(k).step_by(n).zip(c.sample_data.values_as_f32()).for_each(|(to, v)| *to = v);
     }
-    let mut out = Image { w, h, n, data };
-    while out.w > max_dim || out.h > max_dim {
-        out = halve(&out);
+    Some(Image { w: w as u32, h: h as u32, n, data })
+}
+
+/// The depth and ICC profile of a picture file.
+fn stored_in(path: &Path) -> Stored {
+    let mut out = Stored::default();
+    let Ok(bytes) = std::fs::read(path) else { return out };
+    if bytes.starts_with(&EXR) || bytes.starts_with(b"#?") {
+        out.depth = Depth::Float;
+        return out;
     }
-    Some(out)
+    let reader = image::ImageReader::new(std::io::Cursor::new(&bytes)).with_guessed_format();
+    if let Some(mut dec) = reader.ok().and_then(|r| r.into_decoder().ok()) {
+        use image::ImageDecoder;
+        out.icc = dec.icc_profile().ok().flatten().or_else(|| shard_color::icc::in_tiff(&bytes)).map(Arc::new);
+        out.depth = match dec.color_type() {
+            image::ColorType::L16 | image::ColorType::La16 | image::ColorType::Rgb16 | image::ColorType::Rgba16 => Depth::Int16,
+            image::ColorType::Rgb32F | image::ColorType::Rgba32F => Depth::Float,
+            _ => Depth::Int8,
+        };
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grey_and_color_exr_files_are_read() {
+        use exr::prelude::*;
+        let written = |channels: AnyChannels<FlatSamples>| {
+            let mut out = std::io::Cursor::new(Vec::new());
+            exr::prelude::Image::from_channels((2, 1), channels).write().to_buffered(&mut out).unwrap();
+            read_exr(&out.into_inner()).unwrap()
+        };
+        let channel = |n: &str, v: [f32; 2]| AnyChannel::new(n, FlatSamples::F32(v.to_vec()));
+        let grey = written(AnyChannels::sort(SmallVec::from_vec(vec![channel("Y", [0.25, 2.0])])));
+        assert_eq!((grey.n, grey.data), (1, vec![0.25, 2.0]));
+        let rgb = written(AnyChannels::sort(SmallVec::from_vec(vec![channel("R", [1.0, 2.0]), channel("G", [3.0, 4.0]), channel("B", [5.0, 6.0])])));
+        assert_eq!((rgb.n, rgb.data), (3, vec![1.0, 3.0, 5.0, 2.0, 4.0, 6.0]));
+    }
 }

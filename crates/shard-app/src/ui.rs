@@ -16,6 +16,7 @@ use crate::scene::Scene;
 use crate::theme;
 use crate::widgets as w;
 
+mod colour;
 mod quick;
 mod graph;
 mod start;
@@ -107,11 +108,11 @@ fn recorded_brush(diameter: f32, brush: &crate::paint::Brush) -> shard_model::Br
 }
 
 /// What the brush material writes on a paint layer, one uniform value per channel.
-fn brush_values(brush: &crate::paint::Brush) -> Vec<Source> {
+fn brush_values(brush: &crate::paint::Brush, m: &shard_color::Manager) -> Vec<Source> {
     let one = |bit: u32, c: [f32; 3]| Source::Uniform { channels: ChannelSet(1u128 << bit), color: Some(c), opacity: 1.0 };
     let mut out = Vec::new();
     if brush.color_on {
-        out.push(one(0, brush.color.map(shard_compose::srgb_to_linear)));
+        out.push(one(0, m.enter(brush.color.map(shard_compose::srgb_to_linear))));
     }
     for (bit, v) in [(1, brush.height), (7, brush.roughness), (13, brush.metallic)] {
         if let Some(v) = v {
@@ -271,14 +272,14 @@ fn load_painter_cache(
             }
             Some(shard_compose::Image { w: side, h: side, n: k, data })
         };
-        // a project blending in ACEScg caches its colour in ACEScg (sRGB-encoded): to sRGB like the export
-        let aces = bitmaps.as_ref().is_some_and(|b| b.aces_working());
+        // the cache holds colours in the working space, sRGB-encoded: to sRGB like the export
+        let colours = bitmaps.as_ref().map_or_else(shard_color::Manager::legacy, |b| b.colour());
         let base = field(0, 3).map(|mut b| {
-            if aces {
+            if let Some(m) = colours.from_working() {
                 for v in b.data.iter_mut() {
                     *v = shard_compose::srgb_to_linear(v.clamp(0.0, 1.0));
                 }
-                shard_compose::convert_colour(&mut b, &shard_compose::ACESCG_TO_SRGB);
+                shard_compose::convert_colour(&mut b, m);
                 for v in b.data.iter_mut() {
                     *v = shard_compose::linear_to_srgb(v.clamp(0.0, 1.0));
                 }
@@ -291,11 +292,11 @@ fn load_painter_cache(
             if e.data.iter().all(|v| *v <= 0.0) {
                 return None;
             }
-            if aces {
+            if let Some(m) = colours.from_working() {
                 for v in e.data.iter_mut() {
                     *v = shard_compose::srgb_to_linear(v.clamp(0.0, 1.0));
                 }
-                shard_compose::convert_colour(&mut e, &shard_compose::ACESCG_TO_SRGB);
+                shard_compose::convert_colour(&mut e, m);
                 for v in e.data.iter_mut() {
                     *v = shard_compose::linear_to_srgb(v.clamp(0.0, 1.0));
                 }
@@ -620,6 +621,7 @@ pub struct AppState {
     /// Assets found in the configured libraries (the shelf).
     pub assets: Vec<crate::library::Asset>,
     settings_open: bool,
+    project_config: Option<colour::Editing>,
     /// Most texture sets composing at once in the current loading run (0 = nothing loading): the status bar's progress.
     load_peak: u32,
     /// Shading popover tab: 0 viewport shading, 1 post effects.
@@ -644,6 +646,9 @@ pub struct AppState {
     start_find: String,
     /// Export Textures dialog: open, the texture sets ticked, the result of the last export.
     export_open: bool,
+    /// Color space of the next export; `None`: the project's.
+    export_space: Option<String>,
+    export_name_space: bool,
     bake: bake::BakeState,
     export_sets: Vec<bool>,
     export_result: Option<String>,
@@ -993,6 +998,7 @@ impl AppState {
     pub fn new() -> Self {
         let mut st = Self::blank();
         st.config = crate::config::Config::load();
+        st.load_swatches();
         if let Some(d) = crate::config::config_dir() {
             shard_engine::bitmaps::set_kept_resources(d.join("resources"));
         }
@@ -1120,6 +1126,7 @@ impl AppState {
             assets: Vec::new(),
             // SHARD_SETTINGS_TAB=n: start with Settings open on page n (screenshots)
             settings_open: std::env::var_os("SHARD_SETTINGS_TAB").is_some(),
+            project_config: None,
             start_open: false,
             setup_open: false,
             setup_k: 0.0,
@@ -1136,6 +1143,8 @@ impl AppState {
             start_find: String::new(),
             // SHARD_EXPORT_OPEN=1: start with the Export Textures dialog open (screenshots)
             export_open: std::env::var_os("SHARD_EXPORT_OPEN").is_some(),
+            export_space: None,
+            export_name_space: false,
             bake: bake::BakeState::default(),
             new_project: new_project::NewProjectState::default(),
             export_sets: Vec::new(),
@@ -1198,6 +1207,19 @@ impl AppState {
         }
     }
 
+    /// The key the project's color settings are kept under.
+    pub(crate) fn colour_key(&self) -> String {
+        self.project_path.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default()
+    }
+
+    /// The color management of the open project.
+    pub(crate) fn colours(&self) -> std::sync::Arc<shard_color::Manager> {
+        match &self.bitmaps {
+            Some(b) => b.colour(),
+            None => shard_engine::colour::of(&self.colour_key(), || None),
+        }
+    }
+
     /// Index of the active texture set (always valid).
     pub fn active(&self) -> usize {
         self.selected_set.min(self.stacks.len().saturating_sub(1))
@@ -1210,6 +1232,7 @@ impl AppState {
         self.mesh_dirty = true;
         self.project_path = None;
         self.bitmaps = Some(crate::bitmaps::ProjectBitmaps::detached(1024));
+        shard_engine::colour::set("", &shard_color::Settings::for_new_project());
         self.bake_urls.clear();
         self.bake.forget();
         self.stacks.clear();
@@ -1273,6 +1296,7 @@ impl AppState {
             "skew_maps": self.bake_paint_json(path),
             "bake_settings": self.bake_settings_json(path),
             "uv_tiles_split": self.scene.split_uv_tiles,
+            "color_management": self.colours().settings,
         });
         let pf = persist::ProjectFile {
             manifest: persist::Manifest {
@@ -1567,6 +1591,7 @@ impl AppState {
         // saved stacks replace the base's: Painter's cached picture of the base no longer applies
         self.cache_rx = None;
         self.cache_shown.clear();
+        self.restore_colour(&pf.view["color_management"]);
         let mut applied = 0;
         for sd in &pf.sets {
             if let Some(i) = self.stacks.iter().position(|s| s.name == sd.name) {
@@ -1663,6 +1688,7 @@ impl AppState {
             // the viewport lights the model like Painter's default does (Studio Tomoco)
             self.use_default_environment();
             self.apply_project_display(path);
+            shard_engine::colour::forget(&path.to_string_lossy());
             self.bitmaps = crate::bitmaps::ProjectBitmaps::open(path, 1024);
             self.project_path = Some(path.clone());
             self.bake_urls = self.bitmaps.as_ref().map(|b| b.resource_urls()).unwrap_or_default();
@@ -1857,7 +1883,7 @@ impl AppState {
                 let p = full.channels[&0].pixel(0, 0);
                 Some([p[0], p[1], p[2]])
             } else if st.layers.is_empty() {
-                let eff = Document { layers: vec![new_fill_layer("Base", [0.62, 0.62, 0.64])], ..doc };
+                let eff = Document { layers: vec![new_fill_layer("Base", [0.62, 0.62, 0.64], &shard_color::Manager::legacy())], ..doc };
                 let c = shard_compose::compose(&eff, 4, 4, &[0]);
                 let p = c.channels[&0].pixel(0, 0);
                 Some([p[0], p[1], p[2]])
@@ -2259,8 +2285,8 @@ impl AppState {
         let maps: &dyn shard_compose::MeshMaps = set_maps.as_ref().map(|m| m as _).unwrap_or(&no_maps);
         let raster = crate::strokes::SetStrokes::new(&self.scene.mesh, set, self.stroke_aspect);
         let strokes: Option<&dyn shard_compose::StrokeRaster> = Some(&raster);
-        let aces_working = self.bitmaps.as_ref().is_some_and(|b| b.aces_working());
-        let opts = shard_compose::Options { gpu: shard_engine::compose::gpu_compositor(), bitmaps: provider, maps, strokes, skip_unsupported: true, allow_approx: true, aces_working };
+        let colour = self.colours();
+        let opts = shard_compose::Options { gpu: shard_engine::compose::gpu_compositor(), bitmaps: provider, maps, strokes, skip_unsupported: true, allow_approx: true, colour };
         let mut index = String::new();
         for (label, b) in [("AO", Bake::AmbientOcclusion), ("curvature", Bake::Curvature), ("normal", Bake::NormalBase)] {
             let url = find_bake_url(&self.bake_urls, &st.name, b).map(str::to_string);
@@ -2508,7 +2534,7 @@ impl AppState {
         let brush = self.scene.brush;
         let mbrush = recorded_brush(ls.diameter, &brush);
         let eraser = self.scene.tool == Tool::Eraser;
-        let color = if eraser { Vec::new() } else { brush_values(&brush) };
+        let color = if eraser { Vec::new() } else { brush_values(&brush, &self.colours()) };
         let gen = self.refine_gen.get(ls.set).copied().unwrap_or(0);
         let Some(l) = shard_model::edit::layer_at_mut(&mut self.stacks[ls.set].layers, &ls.path) else { return };
         let same = |a: &PaintAction| a.hits.is_empty() && a.pull == pull && a.brush == mbrush && a.color == color && a.opacity == brush.opacity;
@@ -4578,6 +4604,8 @@ impl AppState {
         self.pump_thumbs(ctx);
         self.settings_window(ctx);
         self.export_window(ctx);
+        self.project_config_window(ctx);
+        self.save_swatches();
         self.bake_window(ctx);
         self.new_project_window(ctx);
         self.recovery_window(ctx);
@@ -4918,7 +4946,10 @@ impl AppState {
                     self.scene.clear_paint();
                     ui.close_menu();
                 }
-                ui.add_enabled(false, egui::Button::new("Project Configuration..."));
+                if ui.button("Project Configuration...").clicked() {
+                    self.open_project_config();
+                    ui.close_menu();
+                }
                 if ui.button("Settings...").clicked() {
                     self.settings_open = true;
                     ui.close_menu();
@@ -5272,8 +5303,19 @@ impl AppState {
                             cfg_new[5] = k as i32;
                         }
                         if cur_depth == BitDepth::F16 || cur_depth == BitDepth::F32 {
-                            ui.label(RichText::new("Float files: base and emissive colour are written linear.").size(10.0).color(theme::TEXT_DIM));
+                            ui.label(RichText::new("Float files keep values above 1.").size(10.0).color(theme::TEXT_DIM));
                         }
+                        let colours = self.colours();
+                        let auto = colours.export_space(cur_depth.colour_depth());
+                        let auto = format!("Project ({auto})");
+                        let spaces = colours.spaces(true);
+                        let mut items: Vec<&str> = vec![&auto];
+                        items.extend(spaces.iter().map(String::as_str));
+                        let cur = self.export_space.clone().filter(|s| spaces.contains(s)).unwrap_or_else(|| auto.clone());
+                        if let Some(k) = w::form_combo(ui, "export_space", "Color space", &cur, &items, true) {
+                            self.export_space = (k > 0).then(|| spaces[k - 1].clone());
+                        }
+                        colour::toggle(ui, "Color space in the file names", &mut self.export_name_space);
                         let sizes = [(0, "Each set's own"), (512, "512"), (1024, "1024"), (2048, "2048"), (4096, "4096")];
                         let cur = sizes.iter().find(|s| s.0 == cfg[2]).map(|s| s.1).unwrap_or("Each set's own");
                         let labels: Vec<&str> = sizes.iter().map(|s| s.1).collect();
@@ -5348,6 +5390,8 @@ impl AppState {
                     2 => Some(NormalFormat::DirectX),
                     _ => None,
                 },
+                space: self.export_space.clone(),
+                name_space: self.export_name_space,
             };
             let dir = self.config.export_dir.clone().unwrap_or_default();
             let sets: Vec<usize> = (0..self.stacks.len()).filter(|i| self.export_sets.get(*i).copied().unwrap_or(false)).collect();
@@ -5410,7 +5454,7 @@ impl AppState {
             }
             w::form_title(ui, "CAMERA SETTINGS", false, false);
             w::form_slider(ui, "Field of view (deg)", &mut self.scene.cam.fov, 5.0..=120.0, 0);
-            w::form_combo(ui, "ds_cs", "Color profile", "ACES - sRGB", &["ACES - sRGB"], false);
+            self.view_combo(ui, "ds_cs");
             w::form_title(ui, "VIEWER SETTINGS", false, false);
             w::form_slider(ui, "Ambient occlusion intensity", &mut self.ao_intensity, 0.0..=1.0, 2);
             let levels = [(1u32, "Off"), (2, "2x"), (4, "4x"), (8, "8x")];
@@ -5670,6 +5714,7 @@ impl AppState {
             resources.into_iter().filter_map(|r| self.source_preview(&r).map(|t| (r, t))).collect();
         let ctx_res = self.scene.texs.get(a).map(|t| (t.w, t.h)).unwrap_or((1024, 1024));
         let mesh = self.mesh_box();
+        let colours = self.colours();
         let Some(e) = props_effect_mut(&mut self.stacks[a].layers, &path, pos, in_mask) else { return false };
         let mut changed = false;
         let mut open_picker: Option<usize> = None;
@@ -5683,7 +5728,7 @@ impl AppState {
                         changed |= c;
                         graph_act = graph_act.or(act);
                     } else {
-                        changed |= draw_fill_sources(ui, f, in_mask, iface.as_deref(), &slot_thumbs, ctx_res, &mut open_picker);
+                        changed |= draw_fill_sources(ui, f, in_mask, iface.as_deref(), &slot_thumbs, ctx_res, &mut open_picker, &colours);
                     }
                 }
                 (K::Fill(f), _) => {
@@ -5862,7 +5907,7 @@ impl AppState {
                 },
                 opacity,
             },
-            PickChoice::Texture { resource } => Source::Bitmap { channels, resource: Some(resource), opacity },
+            PickChoice::Texture { resource } => Source::Bitmap { channels, resource: Some(resource), opacity, space: None },
             PickChoice::Anchor { uid } => Source::Reference { channels, opacity, target: uid, levels: None },
         };
         self.mark_recompose();
@@ -6633,28 +6678,14 @@ impl AppState {
         ui.horizontal(|ui| {
             // the colour bar is the colour picker: a click opens it under the bar
             let wd = (ui.available_width() - 32.0).max(40.0);
-            let (rect, resp) = ui.allocate_exact_size(vec2(wd, 24.0), Sense::click());
-            let c = self.scene.brush.color;
-            let to8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-            let mut c32 = Color32::from_rgb(to8(c[0]), to8(c[1]), to8(c[2]));
-            let h = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), theme::anim(0.16));
-            ui.painter().rect_filled(rect, 0.0, c32);
-            ui.painter().rect_stroke(rect, 0.0, Stroke::new(1.0, w::mix(theme::BORDER_STRONG, theme::TEXT, h)), egui::StrokeKind::Inside);
-            if resp.hovered() {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            let colours = self.colours();
+            let mut linear = self.scene.brush.color.map(shard_compose::srgb_to_linear);
+            if colour::colour_button(ui, "brush_colour", &mut linear, &colours, vec2(wd, 24.0)) {
+                self.scene.brush.color = linear.map(shard_compose::linear_to_srgb);
             }
-            let popup = resp.id.with("picker");
-            if resp.clicked() {
-                ui.memory_mut(|m| m.toggle_popup(popup));
+            if w::icon_button(ui, Icon::Dropper, 22.0, self.quick.picking, true).on_hover_text("Eyedropper: click the model to pick its colour").clicked() {
+                self.quick.picking = !self.quick.picking;
             }
-            egui::popup::popup_below_widget(ui, popup, &resp, egui::PopupCloseBehavior::CloseOnClickOutside, |ui| {
-                ui.set_min_width(220.0);
-                if egui::color_picker::color_picker_color32(ui, &mut c32, egui::color_picker::Alpha::Opaque) {
-                    self.scene.brush.color = [c32.r() as f32 / 255.0, c32.g() as f32 / 255.0, c32.b() as f32 / 255.0];
-                }
-            });
-            let (rect, _) = ui.allocate_exact_size(vec2(22.0, 24.0), Sense::hover());
-            crate::icons::draw(ui.painter(), rect, Icon::Dropper, theme::TEXT_DIM);
         });
         let b = &mut self.scene.brush;
         for (l, v, range) in [("Height", &mut b.height, -1.0..=1.0), ("Roughness", &mut b.roughness, 0.0..=1.0), ("Metallic", &mut b.metallic, 0.0..=1.0)] {
@@ -7092,7 +7123,7 @@ impl AppState {
                         self.show_background = !self.show_background;
                     }
                     w::caption(ui, "COLOR");
-                    w::form_combo(ui, "vp_cs", "Color profile", "ACES - sRGB", &["ACES - sRGB"], false);
+                    self.view_combo(ui, "vp_cs");
                     w::caption(ui, "ANTIALIASING");
                     let levels = [(1u32, "Off"), (2, "2x"), (4, "4x"), (8, "8x")];
                     let items: Vec<(&str, bool, &str)> =
@@ -7457,7 +7488,9 @@ impl AppState {
                 );
             } else {
                 let mut path = Vec::new();
+                let colours = self.colours();
                 let mut lc = LayerCtx {
+                    colours: &colours,
                     ch,
                     set: a,
                     thumbs: &self.thumb_tex,
@@ -7571,10 +7604,11 @@ impl AppState {
     fn add_fill_layer(&mut self) {
         self.sync_stacks();
         let c = self.scene.brush.color;
+        let colours = self.colours();
         let a = self.active();
         let st = &mut self.stacks[a];
         let n = st.layers.len() + 1;
-        st.layers.insert(0, new_fill_layer(&format!("Fill layer {n}"), c));
+        st.layers.insert(0, new_fill_layer(&format!("Fill layer {n}"), c, &colours));
         st.session_layers += 1;
         st.selected = Some(vec![0]);
         self.mark_recompose();
@@ -7952,7 +7986,7 @@ fn channel_label(bit: u32) -> String {
     }
 }
 
-fn new_fill_layer(name: &str, color: [f32; 3]) -> Layer {
+fn new_fill_layer(name: &str, color: [f32; 3], m: &shard_color::Manager) -> Layer {
     let all = ChannelSet(1);
     Layer {
         uid: shard_model::next_uid(),
@@ -7972,7 +8006,7 @@ fn new_fill_layer(name: &str, color: [f32; 3]) -> Layer {
                 uv: UvTransform::default(),
                 sources: vec![Source::Uniform {
                     channels: all,
-                    color: Some(color.map(shard_compose::srgb_to_linear)),
+                    color: Some(m.enter(color.map(shard_compose::srgb_to_linear))),
                     opacity: 1.0,
                 }],
                 projector: None,
@@ -8017,14 +8051,13 @@ fn set_blend(l: &mut Layer, ch: u32, mode: u8, opacity: f32) {
     l.blend.push(ChannelBlend { mode: BlendMode(mode), channels: ChannelSet(1u128 << ch), opacity });
 }
 
-fn thumb_color(l: &Layer) -> Option<Color32> {
+fn thumb_color(l: &Layer, m: &shard_color::Manager) -> Option<Color32> {
     for e in &l.content {
         if let EffectKind::Fill(f) = &e.kind {
             for s in &f.sources {
                 if let Source::Uniform { channels, color: Some(c), .. } = s {
                     if channels.contains(0) {
-                        let e = |v: f32| (shard_compose::linear_to_srgb(v) * 255.0 + 0.5) as u8;
-                        return Some(Color32::from_rgb(e(c[0]), e(c[1]), e(c[2])));
+                        return Some(colour::color32(colour::to8(m.leave(*c).map(shard_compose::linear_to_srgb))));
                     }
                 }
             }
@@ -8038,6 +8071,7 @@ fn thumb_color(l: &Layer) -> Option<Color32> {
 struct AssetDrag(usize);
 
 struct LayerCtx<'a> {
+    colours: &'a shard_color::Manager,
     ch: u32,
     /// Texture set shown and the pictures of its layers.
     set: usize,
@@ -8377,8 +8411,36 @@ fn draw_fill_section(ui: &mut egui::Ui, f: &mut Fill, mesh: (glam::Vec3, f32)) -
     changed
 }
 
-/// Resource slot like Painter's: thumbnail, kind on top, name below, remove button. Returns clicked.
-fn resource_slot(ui: &mut egui::Ui, kind: &str, name: &str, thumb: Option<&egui::TextureHandle>) -> bool {
+#[derive(Clone, Copy, PartialEq)]
+enum Slot {
+    Idle,
+    Pick,
+    Clear,
+}
+
+/// The uniform values a source leaves when its resource is removed: one per channel, white in a mask.
+fn cleared_source(src: &Source, in_mask: bool) -> Vec<Source> {
+    let (channels, opacity) = match src {
+        Source::Uniform { channels, opacity, .. }
+        | Source::Bitmap { channels, opacity, .. }
+        | Source::Procedural { channels, opacity, .. }
+        | Source::Reference { channels, opacity, .. } => (*channels, *opacity),
+        Source::Other(_) => return vec![src.clone()],
+    };
+    if in_mask {
+        return vec![Source::Uniform { channels, color: Some([1.0; 3]), opacity }];
+    }
+    (0..128u32)
+        .filter(|b| channels.contains(*b))
+        .map(|b| {
+            let d = shard_compose::default_value(b);
+            Source::Uniform { channels: ChannelSet(1u128 << b), color: Some(std::array::from_fn(|i| d[i.min(d.len() - 1)])), opacity }
+        })
+        .collect()
+}
+
+/// Resource slot like Painter's: thumbnail, kind on top, name below, remove button (`clearable`).
+fn resource_slot(ui: &mut egui::Ui, kind: &str, name: &str, thumb: Option<&egui::TextureHandle>, clearable: bool) -> Slot {
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width() - 4.0, 44.0), Sense::click());
     let rect = rect.shrink2(vec2(w::FORM_PAD, 0.0));
     let p = ui.painter();
@@ -8396,8 +8458,19 @@ fn resource_slot(ui: &mut egui::Ui, kind: &str, name: &str, thumb: Option<&egui:
     }
     p.text(pos2(rect.min.x + 48.0, rect.center().y - 8.0), Align2::LEFT_CENTER, kind, FontId::proportional(10.0), Color32::WHITE);
     p.text(pos2(rect.min.x + 48.0, rect.center().y + 9.0), Align2::LEFT_CENTER, name, FontId::proportional(10.0), theme::TEXT_DIM);
-    crate::icons::draw(p, Rect::from_center_size(pos2(rect.max.x - 14.0, rect.center().y), vec2(14.0, 14.0)), Icon::Close, theme::TEXT_DIM);
-    resp.on_hover_text("Click to pick another resource or an anchor point").clicked()
+    if clearable {
+        let close = Rect::from_center_size(pos2(rect.max.x - 14.0, rect.center().y), vec2(24.0, 24.0));
+        let c = ui.interact(close, resp.id.with("clear"), Sense::click());
+        crate::icons::draw(ui.painter(), close.shrink(5.0), Icon::Close, if c.hovered() { Color32::WHITE } else { theme::TEXT_DIM });
+        if c.on_hover_text("Remove the resource").clicked() {
+            return Slot::Clear;
+        }
+    }
+    if resp.on_hover_text("Click to pick another resource or an anchor point").clicked() {
+        Slot::Pick
+    } else {
+        Slot::Idle
+    }
 }
 
 /// The sources of a fill: GRAYSCALE for a mask fill, MATERIAL (one entry per channel) for layer content.
@@ -8409,8 +8482,11 @@ fn draw_fill_sources(
     thumbs: &std::collections::HashMap<String, egui::TextureHandle>,
     ctx_res: (u32, u32),
     open_picker: &mut Option<usize>,
+    colours: &shard_color::Manager,
 ) -> bool {
+    use colour::{space_combo, Holds};
     let mut changed = false;
+    let mut cleared = None;
     w::form_title(ui, if in_mask { "GRAYSCALE" } else { "MATERIAL" }, false, true);
     ui.add_space(4.0);
     let chan_name = |channels: &shard_model::ChannelSet| -> (u32, String) {
@@ -8423,16 +8499,16 @@ fn draw_fill_sources(
                 let (bit, name) = chan_name(channels);
                 let c = color.unwrap_or([0.0; 3]);
                 if in_mask {
-                    if resource_slot(ui, "grayscale", "Uniform color", None) {
+                    if resource_slot(ui, "grayscale", "Uniform color", None, false) == Slot::Pick {
                         *open_picker = Some(k);
                     }
                     ui.add_space(4.0);
                 }
                 w::form_row(ui, &name, |ui| {
-                    if matches!(bit, 0 | 4) {
-                        let mut srgb = c.map(shard_compose::linear_to_srgb);
-                        if ui.color_edit_button_rgb(&mut srgb).changed() {
-                            *color = Some(srgb.map(shard_compose::srgb_to_linear));
+                    if shard_compose::is_colour(bit) {
+                        let mut linear = colours.leave(c);
+                        if colour::colour_button(ui, ("uniform", k), &mut linear, colours, vec2(64.0, 20.0)) {
+                            *color = Some(colours.enter(linear));
                             changed = true;
                         }
                     } else if bit == 22 {
@@ -8449,23 +8525,41 @@ fn draw_fill_sources(
                             changed = true;
                         }
                     }
-                    ui.label(RichText::new("Uniform").color(theme::TEXT_DIM).size(10.0));
+                    ui.add_space(6.0);
+                    if !in_mask && ui.button("Resource…").on_hover_text("Fill this channel with a resource or an anchor point").clicked() {
+                        *open_picker = Some(k);
+                    }
                 });
             }
-            Source::Bitmap { channels, resource, .. } => {
+            Source::Bitmap { channels, resource, space, .. } => {
                 let (_, name) = chan_name(channels);
+                let holds = Holds::of(channels, in_mask);
+                let auto = match holds {
+                    Holds::Colour => {
+                        let stored = resource.as_deref().map(crate::bitmaps::stored).unwrap_or_default();
+                        let name = shard_compose::resource_name(resource.as_deref().unwrap_or(""));
+                        colours.picture_space(None, name, stored.depth, stored.icc.is_some()).unwrap_or_else(|| "its ICC profile".into())
+                    }
+                    h => h.auto().into(),
+                };
                 let r = resource
                     .as_deref()
                     .map(|r| r.trim_start_matches("file:").split('?').next().unwrap_or(r).rsplit(['/', '\\']).next().unwrap_or(r).to_string());
                 let th = resource.as_deref().and_then(|r| thumbs.get(r));
-                if resource_slot(ui, if in_mask { "grayscale" } else { name.as_str() }, &format!("Texture: {}", r.unwrap_or_else(|| "none".into())), th) {
-                    *open_picker = Some(k);
+                match resource_slot(ui, if in_mask { "grayscale" } else { name.as_str() }, &format!("Texture: {}", r.unwrap_or_else(|| "none".into())), th, true) {
+                    Slot::Pick => *open_picker = Some(k),
+                    Slot::Clear => cleared = Some(k),
+                    Slot::Idle => {}
                 }
+                ui.add_space(4.0);
+                changed |= space_combo(ui, &format!("src_{k}_space"), "Color space", space, holds, &auto, colours);
             }
             Source::Reference { channels, target, .. } => {
                 let (_, name) = chan_name(channels);
-                if resource_slot(ui, if in_mask { "grayscale" } else { name.as_str() }, &format!("Anchor point #{target}"), None) {
-                    *open_picker = Some(k);
+                match resource_slot(ui, if in_mask { "grayscale" } else { name.as_str() }, &format!("Anchor point #{target}"), None, true) {
+                    Slot::Pick => *open_picker = Some(k),
+                    Slot::Clear => cleared = Some(k),
+                    Slot::Idle => {}
                 }
             }
             Source::Procedural { channels, procedural, .. } => {
@@ -8476,8 +8570,10 @@ fn draw_fill_sources(
                     .unwrap_or_else(|| "procedural".into());
                 // resource slot like Painter's (click: pick another resource or an anchor point)
                 let th = procedural.resource.as_deref().and_then(|r| thumbs.get(r));
-                if resource_slot(ui, if in_mask { "grayscale" } else { chan.as_str() }, &title, th) {
-                    *open_picker = Some(k);
+                match resource_slot(ui, if in_mask { "grayscale" } else { chan.as_str() }, &title, th, true) {
+                    Slot::Pick => *open_picker = Some(k),
+                    Slot::Clear => cleared = Some(k),
+                    Slot::Idle => {}
                 }
                 ui.add_space(6.0);
                 // Attributes (collapsed), Color Spaces and Resolution, like Painter's FILL panel
@@ -8488,20 +8584,14 @@ fn draw_fill_sources(
                 }
                 if w::form_sub(ui, &format!("src_{k}_cs"), "Color Spaces", true) {
                     w::form_indent(ui, |ui| {
-                        const SPACES: [&str; 4] = ["auto (data)", "raw", "data", "data - signed normalized"];
                         ui.label(RichText::new("Output color spaces").color(theme::TEXT_DIM).size(10.0));
-                        let ids: Vec<String> = if procedural.outputs.is_empty() {
-                            vec!["output".to_string()]
-                        } else {
-                            procedural.outputs.iter().map(|o| o.id.clone()).collect()
-                        };
-                        for (oi, oid) in ids.iter().enumerate() {
-                            let cur = procedural.outputs.get(oi).map_or(0, |o| o.color_space).clamp(0, 3) as usize;
-                            if let Some(pick) = w::form_combo(ui, &format!("src_{k}_cs_{oi}"), oid, SPACES[cur], &SPACES, true) {
-                                if let Some(o) = procedural.outputs.get_mut(oi) {
-                                    o.color_space = pick as i32;
-                                }
-                            }
+                        for (oi, o) in procedural.outputs.iter_mut().enumerate() {
+                            let holds = Holds::of(&o.channels, in_mask);
+                            let auto = match holds {
+                                Holds::Colour => colours.procedural_space(),
+                                h => h.auto().into(),
+                            };
+                            changed |= space_combo(ui, &format!("src_{k}_cs_{oi}"), &o.id, &mut o.space, holds, &auto, colours);
                         }
                     });
                 }
@@ -8584,6 +8674,11 @@ fn draw_fill_sources(
             }
             Source::Other(_) => {}
         }
+    }
+    if let Some(k) = cleared {
+        let uniform = cleared_source(&f.sources[k], in_mask);
+        f.sources.splice(k..=k, uniform);
+        changed = true;
     }
     changed
 }
@@ -8718,9 +8813,10 @@ fn draw_interface_params(ui: &mut egui::Ui, iface: &shard_formats::sbsar::Interf
                         },
                     };
                     // graph colours are sRGB fractions; the compositor reads them as given
-                    let mut c = cur;
+                    let mut linear = cur.map(shard_compose::srgb_to_linear);
                     w::form_row(ui, &prm.label, |ui| {
-                        if ui.color_edit_button_rgb(&mut c).changed() {
+                        if colour::colour_button(ui, ("graph_colour", id), &mut linear, &shard_color::Manager::legacy(), vec2(64.0, 20.0)) {
+                            let c = linear.map(shard_compose::linear_to_srgb);
                             let t = if prm.ty == 0 {
                                 Tweak::Float(c[0])
                             } else if prm.ty == 3 {
@@ -9222,7 +9318,7 @@ fn layer_rows(ui: &mut egui::Ui, layers: &mut [Layer], depth: usize, path: &mut 
         let picture = |tex: &egui::TextureHandle, r: Rect, ui: &egui::Ui| {
             egui::Image::new(egui::load::SizedTexture::new(tex.id(), r.size())).corner_radius(round).paint_at(ui, r);
         };
-        match (is_group, lc.thumbs.get(&(lc.set, layers[i].uid, false)), thumb_color(&layers[i])) {
+        match (is_group, lc.thumbs.get(&(lc.set, layers[i].uid, false)), thumb_color(&layers[i], lc.colours)) {
             (true, _, _) => {
                 p.rect_filled(th, 0.0, theme::PANEL_ALT);
                 crate::icons::draw(&p, th.shrink(9.0), Icon::Folder, theme::TEXT_DIM);
@@ -9533,7 +9629,7 @@ mod tests {
             duplicate_count: 0,
             duplicate_matrix: None,
         };
-        let mut l = new_fill_layer("Painted", [0.2, 0.3, 0.4]);
+        let mut l = new_fill_layer("Painted", [0.2, 0.3, 0.4], &shard_color::Manager::legacy());
         l.content.push(Effect {
             uid: shard_model::next_uid(),
             visible: true,
@@ -9699,7 +9795,7 @@ mod tests {
         crate::theme::apply(&ctx);
         let mut st = settled(&ctx);
         let a = st.active();
-        let layers: Vec<Layer> = ["One", "Two", "Three"].iter().map(|n| new_fill_layer(n, [0.1; 3])).collect();
+        let layers: Vec<Layer> = ["One", "Two", "Three"].iter().map(|n| new_fill_layer(n, [0.1; 3], &shard_color::Manager::legacy())).collect();
         st.stacks[a].layers = layers.clone();
         st.stacks[a].committed = layers;
         st.show_pane(Pane::Layers);
@@ -9812,7 +9908,7 @@ mod tests {
         if !file.is_file() {
             return;
         }
-        let (mut st, a) = state_with(vec![new_fill_layer("One", [0.1; 3]), new_fill_layer("Two", [0.2; 3])]);
+        let (mut st, a) = state_with(vec![new_fill_layer("One", [0.1; 3], &shard_color::Manager::legacy()), new_fill_layer("Two", [0.2; 3], &shard_color::Manager::legacy())]);
         st.assets = vec![crate::library::Asset { name: "Dust".into(), path: file, kind: crate::library::AssetKind::SmartMaterial, library: 0 }];
         st.stacks[a].selected = Some(vec![1]);
         st.insert_asset(0, None);
@@ -9835,7 +9931,7 @@ mod tests {
         crate::theme::apply(&ctx);
         let mut st = settled(&ctx);
         let a = st.active();
-        let mut masked = new_fill_layer("Masked", [0.5; 3]);
+        let mut masked = new_fill_layer("Masked", [0.5; 3], &shard_color::Manager::legacy());
         shard_model::edit::add_mask(&mut masked, true);
         st.stacks[a].layers = vec![masked.clone()];
         st.stacks[a].committed = vec![masked];
@@ -9888,9 +9984,9 @@ mod tests {
         crate::theme::apply(&ctx);
         let mut st = settled(&ctx);
         let a = st.active();
-        let mut masked = new_fill_layer("Masked", [0.5; 3]);
+        let mut masked = new_fill_layer("Masked", [0.5; 3], &shard_color::Manager::legacy());
         shard_model::edit::add_mask(&mut masked, true);
-        let layers = vec![new_fill_layer("Plain", [0.2; 3]), masked];
+        let layers = vec![new_fill_layer("Plain", [0.2; 3], &shard_color::Manager::legacy()), masked];
         st.stacks[a].layers = layers.clone();
         st.stacks[a].committed = layers;
         st.show_pane(Pane::Layers);
@@ -9919,7 +10015,7 @@ mod tests {
         crate::theme::apply(&ctx);
         let mut st = settled(&ctx);
         let a = st.active();
-        let mut masked = new_fill_layer("Masked", [0.5; 3]);
+        let mut masked = new_fill_layer("Masked", [0.5; 3], &shard_color::Manager::legacy());
         shard_model::edit::add_mask(&mut masked, true);
         st.stacks[a].layers = vec![masked];
         let native = |e: &Effect| matches!(&e.kind, EffectKind::Filter { procedural: Some(p) } if shard_compose::native::is_native(p));
@@ -9949,7 +10045,7 @@ mod tests {
     /// Clear mask empties it and keeps the mask.
     #[test]
     fn mask_invert_and_clear() {
-        let mut l = new_fill_layer("Base", [0.5; 3]);
+        let mut l = new_fill_layer("Base", [0.5; 3], &shard_color::Manager::legacy());
         shard_model::edit::add_mask(&mut l, true);
         let (mut st, a) = state_with(vec![l]);
         st.stacks[a].selected = Some(vec![0]);
@@ -9968,7 +10064,7 @@ mod tests {
 
     #[test]
     fn layer_undo_roundtrip_names_the_edit_and_shares_strokes() {
-        let (mut st, a) = state_with(vec![painted_layer(2000), new_fill_layer("Base", [0.5; 3])]);
+        let (mut st, a) = state_with(vec![painted_layer(2000), new_fill_layer("Base", [0.5; 3], &shard_color::Manager::legacy())]);
         let original = st.stacks[a].layers.clone();
 
         // hide a layer: one entry, named, and the snapshot shares the strokes with the live stack
@@ -10204,7 +10300,7 @@ mod tests {
         let l = &mut st.stacks[0].layers[0];
         (l.name, l.excluded_parts) = ("Rust".into(), vec!["bolt".into()]);
         if let EffectKind::Fill(f) = &mut l.content[0].kind {
-            f.sources.push(Source::Bitmap { channels: all, resource: Some("/curvature Other?version=1".into()), opacity: 1.0 });
+            f.sources.push(Source::Bitmap { channels: all, resource: Some("/curvature Other?version=1".into()), opacity: 1.0, space: None });
         }
         let u = st.stacks[0].layers[1].uid;
         st.extend_pick(u, false);
@@ -10759,7 +10855,7 @@ f 1/1/1 4/4/1 3/3/1
     #[test]
     fn a_drag_over_layer_eyes_is_one_undo_step() {
         let names = ["One", "Two", "Three"];
-        let (mut st, a) = state_with(names.iter().map(|n| new_fill_layer(n, [0.1; 3])).collect());
+        let (mut st, a) = state_with(names.iter().map(|n| new_fill_layer(n, [0.1; 3], &shard_color::Manager::legacy())).collect());
         let ctx = egui::Context::default();
         crate::theme::apply(&ctx);
         let mut time = 10.0f64;
@@ -10800,7 +10896,7 @@ f 1/1/1 4/4/1 3/3/1
 
     #[test]
     fn layer_actions_edit_the_stack_and_undo() {
-        let (mut st, a) = state_with(vec![new_fill_layer("One", [0.1; 3]), new_fill_layer("Two", [0.2; 3])]);
+        let (mut st, a) = state_with(vec![new_fill_layer("One", [0.1; 3], &shard_color::Manager::legacy()), new_fill_layer("Two", [0.2; 3], &shard_color::Manager::legacy())]);
         st.stacks[a].selected = Some(vec![1]);
         let original = st.stacks[a].layers.clone();
 
@@ -10827,9 +10923,9 @@ f 1/1/1 4/4/1 3/3/1
 
     #[test]
     fn selection_follows_the_layer_across_undo() {
-        let (mut st, a) = state_with(vec![new_fill_layer("One", [0.1; 3]), new_fill_layer("Two", [0.2; 3])]);
+        let (mut st, a) = state_with(vec![new_fill_layer("One", [0.1; 3], &shard_color::Manager::legacy()), new_fill_layer("Two", [0.2; 3], &shard_color::Manager::legacy())]);
         // add a layer on top: "Two" (selected) moves from index 1 to index 2
-        st.stacks[a].layers.insert(0, new_fill_layer("Top", [0.9; 3]));
+        st.stacks[a].layers.insert(0, new_fill_layer("Top", [0.9; 3], &shard_color::Manager::legacy()));
         st.stacks[a].selected = Some(vec![2]);
         st.record_layer_change(a);
         assert_eq!(st.undo_labels(), vec!["Add layer 'Top'".to_string()]);
@@ -10844,7 +10940,7 @@ f 1/1/1 4/4/1 3/3/1
         let dir = std::env::temp_dir().join(format!("shard_autosave_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("job.shard");
-        let (mut st, a) = state_with(vec![new_fill_layer("One", [0.1; 3])]);
+        let (mut st, a) = state_with(vec![new_fill_layer("One", [0.1; 3], &shard_color::Manager::legacy())]);
         st.shard_path = Some(file.clone());
         st.config.autosave_secs = 1;
         st.last_autosave = std::time::Instant::now() - std::time::Duration::from_secs(10);
@@ -10854,7 +10950,7 @@ f 1/1/1 4/4/1 3/3/1
         assert!(!dir.join("job_autosave_0.shard").exists());
 
         // an edit: the first slot is written, the next one alternates
-        st.stacks[a].layers.insert(0, new_fill_layer("Two", [0.2; 3]));
+        st.stacks[a].layers.insert(0, new_fill_layer("Two", [0.2; 3], &shard_color::Manager::legacy()));
         st.record_layer_change(a);
         st.autosave_tick();
         for _ in 0..200 {

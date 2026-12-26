@@ -3600,6 +3600,7 @@ dependencies = [
  "rfd",
  "serde",
  "serde_json",
+ "shard-color",
  "shard-compose",
  "shard-engine",
  "shard-formats",
@@ -3611,11 +3612,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "shard-color"
+version = "0.1.0"
+dependencies = [
+ "moxcms",
+ "rayon",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "shard-compose"
 version = "0.1.0"
 dependencies = [
  "rayon",
  "serde_json",
+ "shard-color",
  "shard-formats",
  "shard-model",
 ]
@@ -3628,11 +3640,14 @@ dependencies = [
  "bytemuck",
  "craft-mesh 0.1.0 (git+https://github.com/storytold/craft-libs?rev=05b99ee5dcd64f2c954a693ef361301214ddc3c7)",
  "craft-usd",
+ "exr",
  "glam 0.29.3",
+ "image",
  "png 0.17.16",
  "rayon",
  "serde",
  "serde_json",
+ "shard-color",
  "shard-compose",
  "shard-formats",
  "shard-gpu",
